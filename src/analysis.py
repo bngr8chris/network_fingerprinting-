@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+
+MINIMUM_NETWORK_COLUMNS = 3
+PROFILE_COLUMNS = (
+    "packet_count",
+    "total_bytes",
+    "flow_duration",
+    "packet_size_mean",
+    "iat_mean",
+    "burst_count",
+)
+# Aliases normalize common CSV headers into the feature names already used by the app.
+COLUMN_ALIASES = {
+    "packet_count": ("packets", "total_packets", "num_packets"),
+    "total_bytes": ("bytes", "byte_count", "total_packet_bytes"),
+    "flow_duration": ("duration", "duration_seconds", "duration_s"),
+    "packet_size_mean": ("mean_packet_size", "avg_packet_size"),
+    "iat_mean": (
+        "mean_iat",
+        "avg_iat",
+        "mean_interarrival_time",
+        "avg_interarrival_time",
+        "mean_inter_arrival_time",
+    ),
+    "burst_count": ("num_bursts",),
+}
+
+
+def normalize_network_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy with normalized headers and recognized network-column aliases."""
+    normalized = frame.copy()
+    normalized.columns = [str(column).strip().lower() for column in normalized.columns]
+    for canonical, aliases in COLUMN_ALIASES.items():
+        if canonical not in normalized.columns:
+            source = next((name for name in aliases if name in normalized.columns), None)
+            if source:
+                normalized[canonical] = normalized[source]
+    return normalized
+
+
+def profile_traffic_flows(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Create transparent dataset-relative activity tiers without requiring labels.
+
+    For flow i and available feature set F, score_i is the mean of percentile_rank(x_i)
+    across F. For iat_mean only, use 1 - percentile_rank(x_i), because a shorter gap
+    means more frequent packets. Rows need at least three finite values. Dataset
+    one-third and two-thirds quantiles turn scores into lower, middle, and higher
+    relative tiers. These are descriptive formula outputs, not application predictions
+    or calibrated probabilities.
+    """
+    if frame.empty:
+        raise ValueError("No flow rows are available for formula-based analysis.")
+
+    profiled = normalize_network_columns(frame)
+    values = {}
+    for column in PROFILE_COLUMNS:
+        if column in profiled.columns:
+            numeric = pd.to_numeric(profiled[column], errors="coerce")
+            values[column] = numeric.where(np.isfinite(numeric))
+    numeric = pd.DataFrame(values, index=profiled.index)
+    usable_columns = [column for column in PROFILE_COLUMNS if column in numeric and numeric[column].notna().any()]
+    if len(usable_columns) < MINIMUM_NETWORK_COLUMNS:
+        raise ValueError(
+            "Formula analysis needs at least three numeric networking columns: "
+            "packet_count, total_bytes, flow_duration, packet_size_mean, iat_mean, "
+            "or burst_count."
+        )
+
+    numeric = numeric[usable_columns]
+    profiled["network_feature_count"] = numeric.notna().sum(axis=1)
+    eligible = profiled["network_feature_count"] >= MINIMUM_NETWORK_COLUMNS
+    if not eligible.any():
+        raise ValueError(
+            "No flow row has valid values in at least three networking columns."
+        )
+
+    # Percentile ranks put bytes, counts, durations, and intervals on the same 0-to-1
+    # scale, so a large unit such as bytes cannot dominate only because of its magnitude.
+    ranked = numeric.loc[eligible].rank(pct=True, method="average")
+    if "iat_mean" in ranked:
+        # Reverse this rank so a smaller mean inter-arrival time contributes a larger
+        # activity value, matching the direction of packet-count and byte-count ranks.
+        ranked["iat_mean"] = 1.0 - ranked["iat_mean"]
+    scores = ranked.mean(axis=1)
+    profiled["formula_activity_score"] = np.nan
+    profiled.loc[eligible, "formula_activity_score"] = scores
+
+    if scores.nunique() == 1:
+        tiers = pd.Series("Similar activity", index=scores.index)
+    else:
+        # Tertile boundaries are calculated only from eligible flows in this dataset.
+        # They create relative profile names and are not learned labels or accuracy scores.
+        lower_cutoff, upper_cutoff = scores.quantile([1 / 3, 2 / 3])
+        tiers = pd.Series(
+            np.select(
+                [scores <= lower_cutoff, scores <= upper_cutoff],
+                ["Lower relative activity", "Mid-range relative activity"],
+                default="Higher relative activity",
+            ),
+            index=scores.index,
+        )
+    profiled["formula_traffic_profile"] = pd.Series(pd.NA, index=profiled.index, dtype="string")
+    profiled.loc[eligible, "formula_traffic_profile"] = tiers.astype("string")
+
+    if "packet_count" in numeric and "flow_duration" in numeric:
+        duration = pd.to_numeric(profiled["flow_duration"], errors="coerce")
+        packets = pd.to_numeric(profiled["packet_count"], errors="coerce")
+        # A zero-duration flow has no finite packets-per-second rate, so report it missing.
+        profiled["packets_per_second"] = (packets / duration).where(duration > 0)
+    if "total_bytes" in numeric and "packet_count" in numeric:
+        byte_count = pd.to_numeric(profiled["total_bytes"], errors="coerce")
+        packets = pd.to_numeric(profiled["packet_count"], errors="coerce")
+        # This is observed bytes per recorded packet, not link capacity or throughput.
+        profiled["bytes_per_packet"] = (byte_count / packets).where(packets > 0)
+
+    label_count = (
+        int(profiled["application"].notna().sum())
+        if "application" in profiled
+        else 0
+    )
+    summary = {
+        "flow_count": len(profiled),
+        "profiled_flow_count": int(eligible.sum()),
+        "unprofiled_flow_count": int((~eligible).sum()),
+        "source_file_count": (
+            int(profiled["file_name"].nunique()) if "file_name" in profiled else 0
+        ),
+        "label_count": label_count,
+        "label_column_available": "application" in profiled and label_count > 0,
+        "feature_columns": usable_columns,
+        "profile_counts": {
+            str(name): int(count)
+            for name, count in profiled.loc[eligible, "formula_traffic_profile"].value_counts().items()
+        },
+    }
+    return profiled, summary

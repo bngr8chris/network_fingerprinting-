@@ -1,0 +1,16 @@
+streamlit>=1.39,<2
+pandas>=2.2,<3
+numpy>=1.26,<3
+plotly>=5.24,<7
+scikit-learn>=1.5,<2
+scapy>=2.6,<3
+nfstream>=6.5,<7
+tensorflow-cpu>=2.16,<3
+pyarrow>=18
+rarfile>=4.2,<5
+py7zr>=0.22,<1
+kaggle>=1.6,<2
+matplotlib>=3.9,<4
+reportlab>=4.2,<5
+python-dotenv>=1.0,<2
+pytest>=8.3,<9
