@@ -496,6 +496,18 @@ def render_formula_profile(frame, show_details=False):
     return profiled, summary
 
 
+def render_chart_explanation(paragraphs, formulas):
+    if len(paragraphs) < 3:
+        raise ValueError("Research charts require at least three explanation paragraphs.")
+    st.markdown("**What this chart shows**")
+    for paragraph in paragraphs:
+        st.markdown(paragraph)
+    if formulas:
+        st.markdown("**Formulas represented**")
+        for formula in formulas:
+            st.latex(formula)
+
+
 def render_rq_data_analysis(frame, page, packet_frame=None):
     rq_code = page.split(" - ", maxsplit=1)[0]
     packet_frame = packet_frame if packet_frame is not None else pd.DataFrame()
@@ -578,6 +590,24 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
             ),
             use_container_width=True,
         )
+        render_chart_explanation(
+            (
+                f"The horizontal axis is packet inter-arrival time in seconds, and the "
+                f"vertical axis is packet length in bytes. Point color encodes the "
+                f"selected size-like column `{random_column}`.",
+                f"Each point is one packet with complete numeric values for all three "
+                f"columns. The plot is capped at 5,000 deterministic sample points "
+                f"when a capture set is larger.",
+                "Clusters or trends show association among these recorded fields. "
+                "They do not establish that packet length causes timing differences, "
+                "and repeated packets from a capture are correlated observations.",
+            ),
+            (
+                r"x_i=\Delta t_i=t_i-t_{i-1},\qquad y_i=L_i",
+                r"\mathrm{color}_i=S_i,\quad "
+                "S_i=\\text{selected size-like packet column}",
+            ),
+        )
         correlation = comparison.corr(method="spearman")
         st.plotly_chart(
             px.imshow(
@@ -589,6 +619,25 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
                 title="RQ1 — rank correlation across the three selected columns",
             ),
             use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each heatmap cell compares the ranks of one selected packet column "
+                "with another: inter-arrival time, packet length, or the selected "
+                f"size-like field `{random_column}`.",
+                "Values near +1 indicate that larger ranks tend to occur together; "
+                "values near −1 indicate that larger ranks in one column tend to "
+                "align with smaller ranks in the other.",
+                "Rank correlation is less sensitive to measurement scale than raw "
+                "covariance, but ties, missing rows, capture mix, and correlated "
+                "packets affect interpretation. It is not a causal or classifier score.",
+            ),
+            (
+                r"\rho_s(X,Y)=\operatorname{corr}(\operatorname{rank}(X),"
+                r"\operatorname{rank}(Y))",
+                r"\rho_s=1-\frac{6\sum_i d_i^2}{n(n^2-1)}"
+                r"\quad\text{(no tied ranks)}",
+            ),
         )
         size_column = columns[2]
         st.latex(
@@ -639,6 +688,21 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
                 ),
                 use_container_width=True,
             )
+            render_chart_explanation(
+                (
+                    "The slices show how positive packet inter-arrival gaps are "
+                    "distributed across TCP, UDP, and other transport categories.",
+                    "Each count includes only gaps greater than zero; each percentage "
+                    "is relative to the positive gaps visible in the selected captures.",
+                    "This describes which transports contribute the observed timing "
+                    "samples. It does not imply a protocol-specific latency or account "
+                    "for packet loss, clock precision, or differing capture conditions.",
+                ),
+                (
+                    r"N_q=\#\{i:\mathrm{protocol}_i=q,\Delta t_i>0\}",
+                    r"P(q)=\frac{N_q}{\sum_{q'}N_{q'}}\times100\%",
+                ),
+            )
         st.write(
             f"RQ2 reviews {len(travel_times):,} positive packet travel-time gaps "
             f"across {len(capture_summary):,} captures."
@@ -685,6 +749,31 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
             ),
             use_container_width=True,
         )
+        scatter_equations = (
+            (
+                r"x_i=L_i,\qquad y_i=\Delta t_i=t_i-t_{i-1}",
+                r"\mathrm{color}_i=\mathrm{protocol}_i",
+            )
+            if x_column == "packet_length"
+            else (
+                r"x_i=t_i-\min_{j\in c(i)}t_j,\qquad "
+                r"y_i=\Delta t_i=t_i-t_{i-1}",
+                r"\mathrm{color}_i=\mathrm{protocol}_i",
+            )
+        )
+        render_chart_explanation(
+            (
+                f"The horizontal axis is {x_label.lower()}, while the vertical axis "
+                "is the positive time gap since the preceding packet in that capture.",
+                "Point colors distinguish transport protocols. Hover details provide "
+                "capture name, elapsed capture time, payload length, and protocol when "
+                "those columns are present.",
+                "The scatter compares packet size or position within the capture with "
+                "each recorded gap. It is descriptive: timestamp gaps are not one-way "
+                "network latency or round-trip time.",
+            ),
+            scatter_equations,
+        )
         st.plotly_chart(
             px.box(
                 travel_times,
@@ -699,6 +788,23 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
             ),
             use_container_width=True,
         )
+        render_chart_explanation(
+            (
+                "Each box summarizes positive adjacent-packet time gaps within one "
+                "capture. The line in the box is the median; the box spans the middle "
+                "half of the observed gaps.",
+                "Comparing boxes reveals differences in typical timing and spread "
+                "between capture files. Captures with very different packet counts "
+                "should be interpreted alongside sample counts.",
+                "The whiskers and any displayed points reflect the plotting library's "
+                "quartile rule; this plot hides individual points to keep dense traces "
+                "readable and does not infer path latency.",
+            ),
+            (
+                r"\mathrm{Median}_c=Q_{0.50}(\{\Delta t_i:i\in c,\Delta t_i>0\})",
+                r"\mathrm{IQR}_c=Q_{0.75}(\Delta t)-Q_{0.25}(\Delta t)",
+            ),
+        )
         st.plotly_chart(
             px.bar(
                 capture_summary.sort_values("elapsed_seconds", ascending=False),
@@ -712,6 +818,22 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
                 title="RQ2 — overall observed capture duration",
             ),
             use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each bar measures the observed duration of one source capture, "
+                "computed from its earliest and latest valid packet timestamps.",
+                "Packet counts and mean positive gaps are available on hover to help "
+                "distinguish long recordings from dense packet activity.",
+                "Durations are per-file spans. Summing them does not represent "
+                "wall-clock time between separate recordings, and metadata or clock "
+                "quality can affect comparisons.",
+            ),
+            (
+                r"T_c=\max_{i\in c}(t_i)-\min_{i\in c}(t_i)",
+                r"\overline{\Delta t}_c="
+                r"\frac{1}{n_c}\sum_{\substack{i\in c\\\Delta t_i>0}}\Delta t_i",
+            ),
         )
         st.latex(
             r"\Delta t_i=t_i-t_{i-1},\qquad "
@@ -752,6 +874,22 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
             ),
             use_container_width=True,
         )
+        render_chart_explanation(
+            (
+                "The bars count packet rows by application label inherited from their "
+                "matched flows. This is coverage information before interpreting an "
+                "open-world classifier.",
+                "Labels with many packets can dominate aggregate model metrics, while "
+                "labels with few independent capture sessions may not support a "
+                "reliable holdout.",
+                "The chart is not a prediction result or a measure of classifier "
+                "accuracy. Unlabeled packets are omitted from this labeled-class count.",
+            ),
+            (
+                r"N_k=\#\{i:y_i=k\}",
+                r"\mathrm{Class\ share}_k=\frac{N_k}{\sum_jN_j}",
+            ),
+        )
         st.latex(
             r"c_i=\max_k p(y=k\mid x_i),\qquad "
             r"r_i=1-c_i,\qquad "
@@ -785,6 +923,23 @@ def render_confusion_matrix(metrics, title):
         title=title,
     )
     st.plotly_chart(figure, use_container_width=True)
+    render_chart_explanation(
+        (
+            "Rows are the actual classes and columns are the model's predicted "
+            f"classes. The cell values count {sample_label.lower()} in each actual/"
+            "predicted pair.",
+            "The diagonal contains correct predictions; off-diagonal cells show which "
+            "classes were confused. Read raw counts together with per-class sample "
+            "coverage because large classes can dominate the display.",
+            "The matrix describes this held-out set only. Class-wise precision and "
+            "recall depend on the corresponding row and column totals, and the chart "
+            "does not imply performance on a new capture environment.",
+        ),
+        (
+            r"C_{ab}=\#\{i:y_i=a,\hat y_i=b\}",
+            r"\mathrm{Accuracy}=\frac{\sum_a C_{aa}}{\sum_{a,b}C_{ab}}",
+        ),
+    )
 
 
 def render_packet_risk(metrics, title):
@@ -808,6 +963,23 @@ def render_packet_risk(metrics, title):
             ),
             use_container_width=True,
         )
+        render_chart_explanation(
+            (
+                "The bars count held-out packets assigned to each final predicted "
+                "application label or to the UNKNOWN rejection label.",
+                "Known-label predictions are not guaranteed correct; the chart shows "
+                "predicted totals, so compare it with the confusion matrix to see which "
+                "actual classes contributed those packets.",
+                "These counts come from the selected threshold and the session-disjoint "
+                "test partition. They are not percentages and should be read alongside "
+                "test sample counts.",
+            ),
+            (
+                r"N_k^{pred}=\#\{i:\hat y_i=k\}",
+                r"\hat y_i=\mathrm{UNKNOWN}\ \text{if}\ "
+                r"\max_k p(y=k\mid x_i)<\tau",
+            ),
+        )
     if isinstance(histogram, list) and histogram:
         st.plotly_chart(
             px.bar(
@@ -821,6 +993,21 @@ def render_packet_risk(metrics, title):
                 title=f"{title} — packet prediction-risk distribution",
             ),
             use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "The histogram groups test packets by uncertainty risk, computed as "
+                "one minus the highest known-class probability.",
+                "A larger count in higher-risk bins means more predictions are near "
+                "the selected rejection boundary or have lower maximum class confidence.",
+                "The score is not calibrated error probability. Random Forest class "
+                "probabilities can be overconfident, so treat this as a relative "
+                "uncertainty view rather than a guarantee of correctness.",
+            ),
+            (
+                r"c_i=\max_k p(y=k\mid x_i),\qquad r_i=1-c_i",
+                r"H_b=\#\{i:r_i\in[b/10,(b+1)/10)\}",
+            ),
         )
     if isinstance(by_prediction, list) and by_prediction:
         st.plotly_chart(
@@ -838,6 +1025,22 @@ def render_packet_risk(metrics, title):
                 title=f"{title} — mean packet risk by predicted class",
             ),
             use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each bar is the average uncertainty risk among packets assigned to "
+                "that predicted application or UNKNOWN.",
+                "The color scale shows the share of that predicted group above the "
+                "configured risk cutoff. Hover values show packet count and average "
+                "maximum-class confidence.",
+                "Groups with very few packets can have unstable averages. The chart "
+                "describes prediction confidence, not true error rates; consult the "
+                "confusion matrix for observed label agreement.",
+            ),
+            (
+                r"\bar r_k=\frac{1}{N_k^{pred}}\sum_{i:\hat y_i=k}r_i",
+                r"q_k=\frac{\#\{i:\hat y_i=k,\ r_i>1-\tau\}}{N_k^{pred}}",
+            ),
         )
     if isinstance(metrics.get("mean_prediction_risk"), (int, float)):
         st.metric(
@@ -926,6 +1129,24 @@ def render_packet_activity(metrics, title):
         ),
         use_container_width=True,
     )
+    render_chart_explanation(
+        (
+            "Each bar counts the held-out packets for one inherited application label. "
+            "Color indicates the mean packet length for that label.",
+            "Hover details add payload length, inter-arrival time, direction shares, "
+            "and protocol shares, so differences in packet activity can be compared "
+            "alongside class volume.",
+            "This is descriptive test-set activity, not an independent sample count "
+            "of sessions. Multiple packets from the same flow are correlated, and "
+            "labels are inherited from their matched flows.",
+        ),
+        (
+            r"N_a=\#\{p:y_p=a\}",
+            r"\bar L_a=\frac{1}{N_a}\sum_{p:y_p=a}L_p",
+            r"q_{\mathrm{out},a}="
+            r"\frac{\#\{p:y_p=a,d_p=1\}}{N_a}",
+        ),
+    )
     st.dataframe(activity_frame, use_container_width=True, hide_index=True)
     st.caption(
         "Packet counts, sizes, payload lengths, inter-arrival times, direction, and "
@@ -965,6 +1186,25 @@ def render_feature_importance(metrics, title):
         ),
         use_container_width=True,
     )
+    render_chart_explanation(
+        (
+            "Each feature row shows the change in held-out Macro F1 after that one "
+            "column is shuffled while all other model inputs remain unchanged.",
+            "Positive drops indicate that disrupting the feature reduced this model's "
+            "score on this test sample. Negative values mean the shuffled score was "
+            "higher in these repeated checks.",
+            "The color represents normalized tree impurity importance. Correlated "
+            "features can share or distort importance, so neither value is causal or "
+            "a guarantee of importance on another dataset.",
+        ),
+        (
+            r"I_j=F_{1,\mathrm{macro}}(X)-"
+            r"\frac{1}{R}\sum_{r=1}^{R}"
+            r"F_{1,\mathrm{macro}}(X_{\mathrm{shuffle}(j,r)})",
+            r"G_j=\frac{\mathrm{impurity\ reduction\ attributed\ to}\ j}"
+            r"\mathrm{total\ impurity\ reduction}",
+        ),
+    )
     st.caption(
         "Every available numeric networking feature is used together in the model. "
         "Each bar measures the held-out Macro F1 change when only that feature column "
@@ -993,6 +1233,22 @@ def render_saved_experiment_chart(metrics, rq, title):
                 title=f"{title} — relative traffic profile",
             ),
             use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each slice shows the share of saved flow rows assigned to one "
+                "formula-derived traffic profile.",
+                "The profile labels summarize relative activity from selected numeric "
+                "flow features; they are descriptive tiers, not application "
+                "predictions or supervised model classes.",
+                "Slice size depends on the selected dataset and the rows with enough "
+                "valid feature values. Compare the profile counts with source and "
+                "capture coverage before interpreting the distribution.",
+            ),
+            (
+                r"N_g=\#\{i:\mathrm{profile}(i)=g\}",
+                r"s_g=\frac{N_g}{\sum_hN_h}\times100\%",
+            ),
         )
         return "formula"
 
@@ -1023,6 +1279,22 @@ def render_saved_experiment_chart(metrics, rq, title):
                 ))
                 figure.update_layout(title=f"{title} — cross-environment class flows")
                 st.plotly_chart(figure, use_container_width=True)
+                render_chart_explanation(
+                    (
+                        "The left nodes are actual application classes and the right "
+                        "nodes are predicted classes for the held-out environment.",
+                        "A link's width is proportional to the number of test rows "
+                        "mapped from one actual class to one predicted class. Correct "
+                        "flows connect matching labels; off-diagonal flows show errors.",
+                        "Only classes shared between training and test environments "
+                        "are included. The diagram describes this split and should be "
+                        "read with the shared-class set and test sample count.",
+                    ),
+                    (
+                        r"C_{ab}=\#\{i:y_i=a,\hat y_i=b\}",
+                        r"N_a=\sum_bC_{ab},\qquad \mathrm{correct}_a=C_{aa}",
+                    ),
+                )
                 return "classification"
         st.info("This saved RQ2 run has no usable confusion matrix to visualize.")
         return "classification"
@@ -1048,6 +1320,28 @@ def render_saved_experiment_chart(metrics, rq, title):
                 ),
                 use_container_width=True,
             )
+            render_chart_explanation(
+                (
+                    "The bars compare closed-world Macro F1, open-world Macro F1, "
+                    "unknown detection, and known-class rejection for the saved run.",
+                    "Closed-world F1 covers known test packets; open-world F1 includes "
+                    "the held-out classes recoded as UNKNOWN. The two rejection rates "
+                    "use different denominators, shown by their names.",
+                    "A higher unknown detection rate may come with more known packets "
+                    "rejected. Interpret all bars with the selected threshold, class "
+                    "holdout, and packet counts rather than comparing one score alone.",
+                ),
+                (
+                    r"F_{1,\mathrm{open}}^{macro}="
+                    r"\frac{1}{K}\sum_k\frac{2P_kR_k}{P_k+R_k}",
+                    r"D_{unknown}="
+                    r"\frac{\#\{\text{unknown packets rejected}\}}"
+                    r"\#\{\text{unknown test packets}\}",
+                    r"R_{known}="
+                    r"\frac{\#\{\text{known packets rejected}\}}"
+                    r"\#\{\text{known test packets}\}",
+                ),
+            )
             return "open_world"
 
     matrix = np.asarray(metrics.get("confusion_matrix", []))
@@ -1069,6 +1363,22 @@ def render_saved_experiment_chart(metrics, rq, title):
                 title=f"{title} — recorded metrics",
             ),
             use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each bar displays one finite numeric metric recorded for this saved "
+                "experiment.",
+                "Metric names come from the saved result and are not normalized to a "
+                "shared scale, so the plotted values may represent different "
+                "definitions or units.",
+                "Use the accompanying saved configuration and experiment formulas to "
+                "interpret each bar. This fallback view is descriptive and is not a "
+                "substitute for a matching confusion matrix.",
+            ),
+            (
+                r"m_j=\mathrm{saved\ metric}_j",
+                r"\mathrm{finite}(m_j)\Rightarrow m_j\text{ is included}",
+            ),
         )
     else:
         st.info("This saved experiment contains no numeric result or confusion matrix to chart.")
@@ -1275,7 +1585,7 @@ pages = [
     "Research Overview", "Dataset Explorer", "Network Trace Analysis",
     "Network Fingerprinting", "Packet Extraction",
     "RQ1 - Controlled Evaluation", "RQ2 - Cross-Environment",
-    "RQ3 - Open-World", "Full Evaluation", "Methodology", "Conclusion",
+    "Full Evaluation", "Methodology", "Conclusion",
 ]
 st.sidebar.title("Research Laboratory")
 requested_view = st.query_params.get("view", "")
@@ -2054,6 +2364,41 @@ elif page == "Full Evaluation":
             use_container_width=True,
         )
         st.caption("Bars show the manuscript-reported reference scores for the selected research question, not measurements from the currently loaded captures.")
+        if selected_result.startswith("RQ1"):
+            reference_formulas = (
+                r"\mathrm{Accuracy}=\frac{\sum_kC_{kk}}{\sum_{a,b}C_{ab}}",
+                r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_k"
+                r"\frac{2P_kR_k}{P_k+R_k}",
+            )
+            reference_detail = (
+                "The grouped bars compare the manuscript-reported accuracy and "
+                "Macro F1 values for each model.",
+                "Accuracy weights every test example equally, while Macro F1 gives "
+                "each application class equal weight after computing its F1.",
+                "These fixed reference numbers are not recalculated from the currently "
+                "selected packet data and should not be treated as a direct local run.",
+            )
+        else:
+            reference_formulas = (
+                r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_k"
+                r"\frac{2P_kR_k}{P_k+R_k}",
+                r"F_{1,\mathrm{open}}^{macro}="
+                r"\frac{1}{K'}\sum_{k\in\mathcal{K}\cup\{UNKNOWN\}}"
+                r"\frac{2P_kR_k}{P_k+R_k}",
+                r"FPR_{\mathrm{unseen}}="
+                r"\frac{FP_{\mathrm{unseen}}}{FP_{\mathrm{unseen}}+TN_{\mathrm{unseen}}}",
+            )
+            reference_detail = (
+                "The grouped bars compare reported model scores across the selected "
+                "RQ and its applicable metrics.",
+                "For RQ2, Macro F1 is grouped by environment. For RQ3, the bars "
+                "distinguish closed-world and open-world F1 from unseen-class false "
+                "positive rate.",
+                "The plotted values come from the manuscript reference table. They "
+                "are context for interpreting results, not independent measurements "
+                "of the selected captures.",
+            )
+        render_chart_explanation(reference_detail, reference_formulas)
     else:
         reported_plot = reported.melt(id_vars="Environment", var_name="Model", value_name="Macro F1")
         st.plotly_chart(
@@ -2062,6 +2407,22 @@ elif page == "Full Evaluation":
             use_container_width=True,
         )
         st.caption("Bars compare manuscript-reported Macro F1 by environment and model; they are reference values, not independently reproduced results.")
+        render_chart_explanation(
+            (
+                "Each group represents one manuscript-reported environment, with one "
+                "Macro F1 bar for each compared model.",
+                "The columns in the original table are reshaped only for plotting; "
+                "each bar retains the model and environment pairing from that table.",
+                "These fixed references are not computed from the currently selected "
+                "captures and are shown only as contextual benchmark values.",
+            ),
+            (
+                r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_k"
+                r"\frac{2P_kR_k}{P_k+R_k}",
+                r"P_k=\frac{TP_k}{TP_k+FP_k},\qquad"
+                r"R_k=\frac{TP_k}{TP_k+FN_k}",
+            ),
+        )
 
     st.subheader("Independently Reproduced Results")
     experiments_df = db.get_experiments()
@@ -2110,15 +2471,14 @@ elif page == "Methodology":
         "The RQ pages then use different subsets of those observations to answer "
         "different questions."
     )
-    methodology_links = st.columns(3)
+    methodology_links = st.columns(2)
     for column, target, label in zip(
         methodology_links,
         (
             "RQ1 - Controlled Evaluation",
             "RQ2 - Cross-Environment",
-            "RQ3 - Open-World",
         ),
-        ("Open RQ1", "Open RQ2", "Open RQ3"),
+        ("Open RQ1", "Open RQ2"),
     ):
         column.button(
             label,
@@ -2352,6 +2712,22 @@ elif page == "Conclusion":
                     ),
                     use_container_width=True,
                 )
+                render_chart_explanation(
+                    (
+                        "The histogram groups selected packet rows into packet-length "
+                        "bins and shows how often each byte length occurs.",
+                        "Its shape can expose common packet sizes, spread, and long "
+                        "tails; the plotted sample is capped at 50,000 rows for display "
+                        "when the selected dataset is larger.",
+                        "This is a packet-level description of the selected captures. "
+                        "Repeated packets from the same flow are correlated, and the "
+                        "histogram does not identify application causation.",
+                    ),
+                    (
+                        r"H_b=\#\{p:L_p\in b\}",
+                        r"\widehat{f}(b)=\frac{H_b}{N\,\mathrm{width}(b)}",
+                    ),
+                )
             if "protocol" in page_packets:
                 protocol_counts = (
                     page_packets["protocol"].fillna("OTHER").value_counts()
@@ -2367,6 +2743,21 @@ elif page == "Conclusion":
                         ),
                         use_container_width=True,
                     )
+                    render_chart_explanation(
+                        (
+                            "Each bar counts extracted packet rows by recorded protocol "
+                            "for the currently selected dataset IDs.",
+                            "The counts describe the extractor's supported packet "
+                            "records, not every frame on the original link. Missing or "
+                            "unrecognized protocol values are grouped as OTHER.",
+                            "Compare both counts and shares: a larger class can dominate "
+                            "counts simply because more packets were captured for it.",
+                        ),
+                        (
+                            r"N_q=\#\{p:\mathrm{protocol}(p)=q\}",
+                            r"s_q=\frac{N_q}{\sum_jN_j}",
+                        ),
+                    )
             if not labeled_packets.empty and "application" in labeled_packets:
                 application_counts = (
                     labeled_packets["application"].fillna("Unlabeled").astype(str)
@@ -2381,6 +2772,21 @@ elif page == "Conclusion":
                         title="Matched packet rows by inherited application label",
                     ),
                     use_container_width=True,
+                )
+                render_chart_explanation(
+                    (
+                        "Bars count packet rows matched to each inherited application "
+                        "label across the selected datasets.",
+                        "Labels originate from matched flow records, so every packet "
+                        "from a labeled flow inherits that flow's application label.",
+                        "Treat these as labeled packet volumes rather than independent "
+                        "session totals; flows and captures can contribute unequal "
+                        "numbers of correlated packets.",
+                    ),
+                    (
+                        r"N_a=\#\{p:\mathrm{label}(p)=a\}",
+                        r"s_a=\frac{N_a}{\sum_jN_j}",
+                    ),
                 )
             if not capture_times.empty:
                 duration_chart = capture_times.sort_values(
@@ -2399,6 +2805,23 @@ elif page == "Conclusion":
                         },
                     ),
                     use_container_width=True,
+                )
+                render_chart_explanation(
+                    (
+                        "Each bar gives the first-to-last observed timestamp span for "
+                        "one source capture; the figure displays up to 30 longest spans.",
+                        "Hover values provide packet count and mean positive "
+                        "inter-arrival gap, enabling duration comparisons alongside "
+                        "capture volume and timing cadence.",
+                        "The span is bounded by observed packet timestamps. It is not "
+                        "network latency, and summing capture spans does not represent "
+                        "wall-clock time between separate recordings.",
+                    ),
+                    (
+                        r"T_c=\max_{i\in c}(t_i)-\min_{i\in c}(t_i)",
+                        r"\overline{\Delta t}_c="
+                        r"\frac{1}{n_c}\sum_{\substack{i\in c\\\Delta t_i>0}}\Delta t_i",
+                    ),
                 )
         else:
             st.info(
@@ -2472,6 +2895,25 @@ elif page == "Conclusion":
                     title="Saved RQ scores — selected dataset(s)",
                 ),
                 use_container_width=True,
+            )
+            render_chart_explanation(
+                (
+                    "Each bar displays the most relevant saved score for one research "
+                    "question, matched to the exact selected dataset IDs.",
+                    "RQ1 and RQ2 use closed-world Macro F1, while RQ3 uses open-world "
+                    "Macro F1 with an UNKNOWN class. Hover data identifies analysis "
+                    "unit and test sample count.",
+                    "Because test populations and definitions differ, these scores "
+                    "summarize three separate questions and must not be interpreted as "
+                    "a common-model leaderboard.",
+                ),
+                (
+                    r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_k"
+                    r"\frac{2P_kR_k}{P_k+R_k}",
+                    r"F_{1,\mathrm{open}}^{macro}="
+                    r"\frac{1}{K'}\sum_{k\in\mathcal{K}\cup\{UNKNOWN\}}"
+                    r"\frac{2P_kR_k}{P_k+R_k}",
+                ),
             )
         st.caption(
             "Scores are matched to the exact selected dataset IDs. RQ1/RQ2 closed-world "

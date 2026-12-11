@@ -155,9 +155,12 @@ The **Machine Learning** page can run and save three labeled-flow experiments:
 
 ## Research-question evaluations
 
-The app has three research-question pages. Each produces a distinct packet-level chart
-and formula; supervised packet runs also save their configuration, metrics, and
-predictions separately from supplementary flow-level results.
+The sidebar exposes RQ1 and RQ2 as separate research-question pages. Each produces
+distinct packet-level charts with explanatory paragraphs and the formulas represented
+by each chart. RQ3 is retained for previously saved open-world results and the combined
+Conclusion, but is no longer a navigation link. Supervised packet runs save their
+configuration, metrics, and predictions separately from supplementary flow-level
+results.
 
 - **RQ1 — Packet-column comparison:** compares packet inter-arrival time (`iat`), packet
   length (`packet_length`), and a reproducibly selected available size-like column
