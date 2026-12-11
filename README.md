@@ -53,9 +53,10 @@ packet frames and redraws the packet charts against that selection.
 To open the full evaluation directly after starting the app, visit
 `http://localhost:8501/?view=evaluation` (the older `?view=results` link remains supported).
 The Research Overview home page also links to the architecture map and pipeline, and to
-the detailed RQ1 and RQ2 reviews. These views can be opened directly at
+the detailed RQ1, RQ2, and RQ3 reviews. These views can be opened directly at
 `http://localhost:8501/?view=architecture` (or `?view=pipeline`),
-`http://localhost:8501/?view=rq1`, and `http://localhost:8501/?view=rq2`.
+`http://localhost:8501/?view=rq1`, `http://localhost:8501/?view=rq2`, and
+`http://localhost:8501/?view=rq3`.
 For faster page transitions, the selected flow and packet tables are reused within the
 current Streamlit session instead of being reloaded for every page; processing new data
 invalidates those session-local frames.
@@ -159,11 +160,11 @@ The **Machine Learning** page can run and save three labeled-flow experiments:
 
 ## Research-question evaluations
 
-The sidebar exposes RQ1 and RQ2 as separate research-question pages. Each produces
+The sidebar exposes RQ1, RQ2, and RQ3 as separate research-question pages. Each produces
 distinct packet-level charts with explanatory paragraphs and the formulas represented
-by each chart. RQ3 is retained for previously saved open-world results and the combined
-Conclusion, but is no longer a navigation link. Supervised packet runs save their
-configuration, metrics, and predictions separately from supplementary flow-level
+by each chart. RQ3 combines the open-world prediction-risk analysis with packet-rate,
+baseline-deviation, ranking, and model-reference charts. Supervised packet runs save
+their configuration, metrics, and predictions separately from supplementary flow-level
 results.
 
 - **RQ1 — Packet-column comparison:** compares packet inter-arrival time (`iat`), packet
@@ -174,18 +175,19 @@ results.
   also charts training versus held-out Macro F1 and held-out F1 by application class.
   The packet Random Forest uses only those three selected columns and keeps capture
   sessions disjoint between training and test.
-- **RQ2 — Packet timing:** plots positive inter-arrival gaps by capture and total
-  observed capture duration, calculated as the last timestamp minus the first timestamp.
+- **RQ2 — Packet timing:** charts protocol share, packet travel-time gaps against labeled
+  packet columns, gap distributions by capture, and total observed capture duration as a
+  line graph. Duration is calculated as the last timestamp minus the first timestamp.
   The existing cross-environment classifier remains supplementary and requires at least
   two labeled environments and two shared application classes.
 - **RQ3 — Open-world packet predictions and risk:** withholds selected application
   labels as unknown and rejects low-confidence packet predictions. It shows predicted
   packet labels and confidence-derived risk summaries alongside open-world scores.
-  The Conclusion also calculates per-capture packet/s and bytes/s from positive
-  inter-arrival gaps, ranks packets by rate, and compares packet-size/timing vectors
-  with each capture's first packet using standardized feature distance. This is a
-  statistical deviation proxy, not physical network distance or end-to-end latency.
-  Packet labels are inherited from matched flows. The Conclusion also shows the
+  The RQ3 page and Conclusion calculate per-capture packet/s and bytes/s from positive
+  inter-arrival gaps, rank packets by rate, and compare packet-size/timing vectors with
+  each capture's first packet using standardized feature distance. This is a statistical
+  deviation proxy, not physical network distance or end-to-end latency. Packet labels
+  are inherited from matched flows. The RQ3 page and Conclusion also show the
   manuscript-reference comparison of Random Forest, 1D-CNN, and FOAP; only the
   Random-Forest open-world packet runner is locally reproduced by this application.
 
@@ -299,11 +301,12 @@ and evaluation pages. If the app is opened with `?view=evaluation` or its older
 `?view=results` alias in a fresh session, Full Evaluation is selected directly.
 `?view=trace` selects Network Trace Analysis. The shortcuts update the sidebar selection
 through Streamlit callbacks, so the selected view and visible page remain synchronized.
-The home page also links to **Architecture & Pipeline**, **RQ1**, and **RQ2**. Their
-`?view=architecture`, `?view=rq1`, and `?view=rq2` links open those guides directly.
-Architecture & Pipeline maps data ingestion through packet tracing, fingerprint features,
-evaluation, and reporting. Its RQ1 and RQ2 review links explain packet fields, timing
-measurements, and how to interpret the experiments.
+The home page also links to **Architecture & Pipeline**, **RQ1**, **RQ2**, and **RQ3**.
+Their `?view=architecture`, `?view=rq1`, `?view=rq2`, and `?view=rq3` links open those
+guides directly. Architecture & Pipeline maps data ingestion through packet tracing,
+fingerprint features, evaluation, and reporting. The research-question reviews explain
+packet fields, timing measurements, open-world predictions, and how to interpret the
+experiments.
 
 ### Dataset Explorer: choosing and preparing data
 

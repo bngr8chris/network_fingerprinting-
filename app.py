@@ -904,10 +904,11 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
             ),
         )
         st.plotly_chart(
-            px.bar(
+            px.line(
                 capture_summary.sort_values("elapsed_seconds", ascending=False),
                 x="_capture",
                 y="elapsed_seconds",
+                markers=True,
                 hover_data=["packets", "mean_interarrival_seconds"],
                 labels={
                     "_capture": "Capture",
@@ -919,8 +920,10 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
         )
         render_chart_explanation(
             (
-                "Each bar measures the observed duration of one source capture, "
-                "computed from its earliest and latest valid packet timestamps.",
+                "Each marker measures one source capture's observed duration, "
+                "computed from its earliest and latest valid packet timestamps. "
+                "Captures are ordered from longest to shortest; connecting lines "
+                "show this sorted comparison, not chronological time between files.",
                 "Packet counts and mean positive gaps are available on hover to help "
                 "distinguish long recordings from dense packet activity.",
                 "Durations are per-file spans. Summing them does not represent "
@@ -2060,6 +2063,7 @@ pages = [
     "Research Overview", "Dataset Explorer", "Network Trace Analysis",
     "Network Fingerprinting", "Packet Extraction", "Architecture & Pipeline",
     "RQ1 - Controlled Evaluation", "RQ2 - Cross-Environment",
+    "RQ3 - Open-World Predictions",
     "Full Evaluation", "Methodology", "Conclusion",
 ]
 st.sidebar.title("Research Laboratory")
@@ -2072,6 +2076,7 @@ requested_pages = {
     "pipeline": "Architecture & Pipeline",
     "rq1": "RQ1 - Controlled Evaluation",
     "rq2": "RQ2 - Cross-Environment",
+    "rq3": "RQ3 - Open-World Predictions",
     "methodology": "Methodology",
 }
 default_page = requested_pages.get(requested_view, pages[0])
@@ -2171,7 +2176,7 @@ if page == "Research Overview":
         )
 
     st.subheader("Architecture and research-question guides")
-    guide_columns = st.columns(3)
+    guide_columns = st.columns(4)
     guide_columns[0].link_button(
         "Architecture map and pipeline",
         "?view=architecture",
@@ -2187,10 +2192,15 @@ if page == "Research Overview":
         "?view=rq2",
         use_container_width=True,
     )
+    guide_columns[3].link_button(
+        "Review RQ3 — predictions and risk",
+        "?view=rq3",
+        use_container_width=True,
+    )
     st.caption(
         "The architecture guide maps capture ingestion through packet tracing, "
-        "fingerprint analysis, and saved results. RQ1 and RQ2 provide detailed "
-        "worked reviews of packet fields, timing measurements, and interpretation."
+        "fingerprint analysis, and saved results. RQ1–RQ3 provide detailed reviews "
+        "of packet fields, timing measurements, open-world predictions, and interpretation."
     )
 
     if overview_flows.empty:
@@ -2673,6 +2683,9 @@ elif page.startswith("RQ"):
     render_rq_data_analysis(df, page, packet_analysis_df)
     if page.startswith("RQ1"):
         render_saved_rq1_f1_charts(selected_dataset_ids())
+    if page.startswith("RQ3"):
+        render_rq3_packet_comparison(page_packets)
+        render_rq3_model_reference_comparison()
     if df.empty:
         st.info(
             "No flow rows are available for supervised experiments. Load labeled "
@@ -3094,14 +3107,15 @@ elif page == "Methodology":
         "The RQ pages then use different subsets of those observations to answer "
         "different questions."
     )
-    methodology_links = st.columns(2)
+    methodology_links = st.columns(3)
     for column, target, label in zip(
         methodology_links,
         (
             "RQ1 - Controlled Evaluation",
             "RQ2 - Cross-Environment",
+            "RQ3 - Open-World Predictions",
         ),
-        ("Open RQ1", "Open RQ2"),
+        ("Open RQ1", "Open RQ2", "Open RQ3"),
     ):
         column.button(
             label,
@@ -3168,7 +3182,8 @@ elif page == "Methodology":
     st.write(
         "RQ3 holds selected application classes out of training, predicts individual "
         "packets from the remaining known classes, and rejects low-confidence outputs "
-        "as UNKNOWN. Charts show final prediction counts and confidence-derived risk."
+        "as UNKNOWN. The page shows prediction coverage, packet-rate/deviation "
+        "comparisons, rankings, and model references."
     )
     st.latex(
         r"c_i=\max_k p(y=k\mid x_i),\qquad r_i=1-c_i"
@@ -3191,8 +3206,8 @@ elif page == "Methodology":
 
     st.subheader("RQ3 — packet rate and first-packet deviation")
     st.write(
-        "The Conclusion compares each packet within its source capture. It uses the "
-        "first valid packet as the reference row, computes packet and byte rates only "
+        "RQ3 and Conclusion compare each packet within its source capture. They use the "
+        "first valid packet as the reference row, compute packet and byte rates only "
         "for positive timestamp gaps, and ranks feature-space deviation from that "
         "reference. The distance is a statistical packet-feature proxy, not an actual "
         "network path measurement."
