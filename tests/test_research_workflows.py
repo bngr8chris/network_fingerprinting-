@@ -138,6 +138,26 @@ def test_packet_classifier_scores_each_packet_without_session_leakage():
         )
 
 
+def test_packet_classifier_supports_rq1_three_column_comparison():
+    frame = labeled_packets()
+    train, test = split_by_session(frame, random_seed=3)
+    selected_columns = [
+        "application", "session_id",
+        "packet_length", "iat", "payload_length",
+    ]
+
+    result = evaluate_packet_random_forest(
+        train[selected_columns],
+        test[selected_columns],
+        n_estimators=20,
+        random_seed=3,
+    )
+
+    assert result.metrics["feature_columns"] == [
+        "packet_length", "payload_length", "iat",
+    ]
+
+
 def test_packet_open_world_evaluation_reports_unknown_packet_detection():
     result, metrics = run_open_world_packets(
         labeled_packets(), ["app-d"], threshold=0.6,
@@ -150,6 +170,12 @@ def test_packet_open_world_evaluation_reports_unknown_packet_detection():
     )
     assert 0 <= metrics["open_world_macro_f1"] <= 1
     assert len(result.predictions) == metrics["test_samples"]
+    assert 0 <= metrics["mean_prediction_risk"] <= 1
+    assert 0 <= metrics["high_risk_packet_share"] <= 1
+    assert sum(
+        row["packets"] for row in metrics["packet_risk_histogram"]
+    ) == metrics["test_samples"]
+    assert result.probabilities is not None
 
 
 def test_existing_machine_learning_training_helpers_still_work():

@@ -45,8 +45,10 @@ timeline; protocol counts; an extracted packet table; and the bidirectional flow
 from the selected capture. Packet payload bytes are counted but not displayed. **Network
 Fingerprinting** and **Packet Extraction** provide flow-level packet-size, inter-arrival,
 duration, and signed-sequence views. **Full Evaluation** keeps manuscript reference
-scores distinct from results produced from the loaded data. The home page, each RQ page,
-and Full Evaluation also provide a formula-based traffic story for unlabeled data.
+scores distinct from results produced from the loaded data. **Methodology** documents
+the packet-tracing formulas, and **Conclusion** summarizes the selected captures and
+compares matching RQ1–RQ3 runs. Changing the selected dataset IDs reloads the flow and
+packet frames and redraws the packet charts against that selection.
 
 To open the full evaluation directly after starting the app, visit
 `http://localhost:8501/?view=evaluation` (the older `?view=results` link remains supported).
@@ -153,58 +155,49 @@ The **Machine Learning** page can run and save three labeled-flow experiments:
 
 ## Research-question evaluations
 
-The five RQ pages run Random Forest evaluations and save the configuration, metrics, and
-predictions to the research database. Each supported run has a flow-level evaluation and,
-when labeled packet rows are available, a separate packet-level evaluation. A page does
-not substitute manuscript values when the data are insufficient.
+The app has three research-question pages. Each produces a distinct packet-level chart
+and formula; supervised packet runs also save their configuration, metrics, and
+predictions separately from supplementary flow-level results.
 
-- **RQ1 — Controlled evaluation:** creates a session-disjoint train/test split, trains on
-  the training sessions, evaluates on held-out sessions, and saves the tree count and
-  session counts with the metrics.
-- **RQ2 — Cross-environment:** holds one selected environment out for testing and trains
-  on the remaining environments. It removes any session overlap, restricts both sets to
-  shared application labels, and requires at least two shared classes.
-- **RQ3 — Open-world:** holds selected application classes out as unknown, trains on
-  known classes, and rejects predictions whose maximum Random Forest class probability
-  is below the selected threshold. It reports closed-world and open-world macro F1,
-  unknown detection rate, and false-positive rate on known examples.
-- **RQ4 — Traffic concurrency:** compares the 1–2-app group with the 3+-app group using
-  the `concurrency` metadata field. Each group is evaluated and saved separately.
-- **RQ5 — Bandwidth sensitivity:** evaluates `<10 Mbps`, `10–50 Mbps` (inclusive), and
-  `>50 Mbps` groups from the numeric `bandwidth_mbps` field. Each available group is
-  evaluated and saved separately.
+- **RQ1 — Packet-column comparison:** compares packet inter-arrival time (`iat`), packet
+  length (`packet_length`), and a reproducibly selected available size-like column
+  (currently `payload_length`). Its scatter plot and Spearman-correlation heatmap show
+  how the three columns relate. The packet Random Forest uses only those three selected
+  columns and keeps capture sessions disjoint between training and test.
+- **RQ2 — Packet timing:** plots positive inter-arrival gaps by capture and total
+  observed capture duration, calculated as the last timestamp minus the first timestamp.
+  The existing cross-environment classifier remains supplementary and requires at least
+  two labeled environments and two shared application classes.
+- **RQ3 — Open-world packet predictions and risk:** withholds selected application
+  labels as unknown and rejects low-confidence packet predictions. It shows predicted
+  packet labels and confidence-derived risk summaries alongside open-world scores.
+  Packet labels are inherited from matched flows.
 
-The results page gives each RQ its own comparison formula and interpretation: RQ1
-reports session-held-out closed-world scores; RQ2 reports the held-out-environment
-Macro-F1 gap and shared-class count; RQ3 measures open-world recognition and unknown
-rejection; RQ4 reports the high-minus-low concurrency Macro-F1 difference; and RQ5
-reports each bandwidth band's difference from the low-band baseline. RQ4/RQ5 save the
-group comparison alongside each successful tier run. Packet evaluations additionally
-show test-packet counts, sizes, payload lengths, inter-arrival times, directions, and
-protocol shares by inherited application label.
+RQ1's feature comparison reports rank associations, not causal effects. RQ2's packet
+travel time means inter-arrival time between captured packets, not one-way latency or
+round-trip time. RQ3 defines uncertainty risk as `1 - max(class probability)`; this
+score is not calibrated as a probability of an error. For open-world classification, a
+packet is rejected when its maximum known-class probability is below the selected
+threshold.
 
-Each flow-level model uses all available numeric networking feature columns together.
-Its held-out feature chart compares columns individually by repeatedly shuffling one
-column at a time and measuring the Macro F1 decrease; the chart also reports the
-Random Forest's normalized impurity importance. These are predictive associations, not
-causal effects. The session split and the RQ-specific subset remain unchanged for this
-comparison.
+Flow-level models use available numeric networking features together. Their held-out
+feature charts compare columns by repeatedly shuffling one column at a time and
+measuring the Macro F1 decrease; the chart also reports normalized Random Forest
+impurity importance. These are predictive associations, not causal effects.
 
 Packet-level models use one extracted IP packet per sample. Packet labels and RQ metadata
 are inherited from the matching flow using dataset, source-file, and flow identifiers.
-Packet features are length, payload length, inter-arrival time, direction, and TCP/UDP/
-other-transport indicators; IP addresses, ports, timestamps, and identifiers are not
-predictive inputs. Packet-level train/test splits keep all packets from a capture session
-together. Packet results are saved separately from flow results, so their sample counts
-and scores must not be compared as if they were the same unit of analysis. If packet rows
-cannot be matched to labeled flows or do not support a leakage-safe split, the app keeps
-the flow result and reports why packet evaluation was unavailable.
+Packet features can include length, payload length, inter-arrival time, direction, and
+TCP/UDP/other-transport indicators; IP addresses, ports, timestamps, and identifiers are
+not predictive inputs. Packet-level train/test splits keep all packets from a capture
+session together. Packet results are saved separately from flow results, so their sample
+counts and scores must not be compared as if they were the same unit of analysis. If
+packet rows cannot be matched to labeled flows or do not support a leakage-safe split,
+the app reports why packet evaluation was unavailable.
 
-RQ2 needs at least two labeled environments; RQ3 needs at least three application
-classes. RQ4 requires integer `concurrency` metadata and RQ5 requires numeric
-`bandwidth_mbps`. Use multiple labeled capture sessions per class and relevant group to
-provide viable held-out sessions. Insufficient coverage is reported rather than filled
-with reference or synthetic results.
+RQ3 needs at least three application classes. Use multiple labeled capture sessions per
+class to provide viable held-out sessions. Insufficient coverage is reported rather
+than filled with reference or synthetic results.
 
 For classification evaluations, accuracy is the share of correct predictions; macro
 precision, recall, and F1 are calculated across classes with zero-division values set to
@@ -223,9 +216,9 @@ compared when their protocols and samples are compatible.
   leakage-safe split.
 - Class imbalance, unequal packet counts, and different capture durations can distort
   aggregate metrics. Interpret them alongside test sample counts and confusion matrices.
-- Environment, concurrency, and bandwidth metadata may be missing or inferred from
-  filenames. Cross-environment, concurrency, and bandwidth comparisons are not valid
-  without complete, consistent, and appropriately measured metadata.
+- Environment metadata may be missing or inferred from filenames, which can invalidate
+  RQ2's cross-environment comparison. Verify its source and consistency before
+  interpreting the result.
 - Packet experiments cover supported extracted IP packets and packet metadata; they do
   not decode encrypted payloads or represent every link-layer frame. Packets from the
   same flow are correlated and are not independent capture sessions.
@@ -584,6 +577,11 @@ row positions act as distinct groups, which prevents identical row membership bu
 not establish that records came from independent real-world sessions. Meaningful
 session-level evaluation requires genuine session identifiers.
 
+The packet comparison is deliberately narrower: it plots `packet_length`, `iat`, and
+one seeded selection from available size-like columns (currently `payload_length`) and
+reports their Spearman correlations. The packet-level Random Forest uses that same
+three-column set; it does not silently add direction or protocol features to RQ1.
+
 RQ1 answers a limited question: how does this model perform on a session-held-out split
 from this labeled dataset under the selected configuration? It does not answer whether
 the model generalizes across environments, device versions, network providers, capture
@@ -612,6 +610,11 @@ environment scores without checking that the class set and capture protocol are
 comparable. A lower score can reflect a genuine domain shift, but it can also reflect
 small test size, label mismatch, device differences, or extraction artifacts.
 
+RQ2's packet charts are separate from that classifier: they show positive adjacent
+packet timestamp gaps by capture and each capture's first-to-last observed duration.
+These are inter-arrival and capture-window measurements, not one-way latency or
+round-trip time.
+
 ### RQ3 — open-world evaluation
 
 RQ3 requires at least three application classes in the loaded data: at least two classes
@@ -628,6 +631,10 @@ test rows assigned `<UNKNOWN>`. These metrics describe class rejection under the
 chosen split and threshold; they do not prove that every truly novel application will be
 rejected.
 
+The packet RQ3 charts also show final predicted-label counts and the distribution of
+`1 - max(class probability)` by predicted label. This confidence-derived risk is an
+uncertainty indicator, not a calibrated probability of error.
+
 The implementation removes training rows whose sessions overlap known-test sessions or
 unknown sessions where session identifiers are present. This guard helps avoid direct
 session leakage between training and test. It cannot detect duplicated content with
@@ -635,35 +642,6 @@ different session IDs. The threshold is based on Random Forest class probabiliti
 can be sensitive to calibration. A full threshold analysis should preserve the same
 held-out split while reporting multiple thresholds, rather than choosing a threshold
 after inspecting a single test outcome.
-
-### RQ4 — concurrency evaluation
-
-RQ4 requires numeric concurrency metadata. Values from one through two are grouped as
-Low (1–2 apps); values of three or more are grouped as High (3+ apps). The page evaluates
-each group separately with a session-held-out Random Forest and records a run for each
-group that has enough data. A group can be omitted with a warning if it cannot support
-a leakage-safe split or sufficient class coverage.
-
-Concurrency metadata is an integer count of simultaneously active applications, not a
-measured packet concurrency statistic. Confirm the label source and how the count was
-collected. A capture filename pattern such as `concurrency_3` is parsed as three.
-Comparisons should state how concurrency was created, whether the same app combinations
-appear across groups, and whether traffic volume or duration differs alongside
-concurrency.
-
-### RQ5 — bandwidth sensitivity
-
-RQ5 requires numeric bandwidth metadata in Mbps. The page forms three conditions:
-below 10 Mbps, from 10 through 50 Mbps inclusive, and above 50 Mbps. It attempts a
-session-held-out Random Forest within each nonempty condition and stores the result
-separately. Empty or undersized groups may not produce a score.
-
-The app does not infer a rate from packet throughput or calculate a network bottleneck.
-It relies on the provided metadata. Verify that values are genuinely in Mbps and that
-the conditions represent the intended network constraint. Captures can differ in
-latency, loss, device scheduling, and session duration even if their nominal bandwidth
-is equal. The three-tier result is therefore an observational comparison unless the
-experiment controlled those other conditions.
 
 ### Full Evaluation: reported and reproduced evidence
 
@@ -831,11 +809,9 @@ session-grouped split may behave like a row split and fail to prevent leakage. I
 multiple sessions share one ID, they are forced into the same partition, which can
 reduce training or test coverage.
 
-Keep numeric metadata numeric. `concurrency` should represent active application
-count. `bandwidth_mbps` should be a positive numeric value in Mbps under the current RQ5
-thresholds. Do not encode ranges as strings such as `"10-50"` if the UI expects a
-single number. For CSV, include a `session_id` column and the exact label field you
-intend to use.
+Keep numeric metadata numeric. For CSV, include a `session_id` column and the exact
+label field you intend to use. Environment metadata should consistently identify the
+capture domain when reproducing RQ2.
 
 ### Preserve a run record outside the app
 
@@ -922,9 +898,8 @@ packet records, so the packet timeline will remain empty for a CSV-only dataset.
 Read the warning or error displayed on the page. Tabular classification needs at least
 two labeled classes and enough rows and sessions for its split. RQ2 needs at least two
 shared application classes across environments. RQ3 needs known and held-out classes.
-RQ4 and RQ5 need numeric metadata in their respective columns, and individual tiers
-need sufficient class and session coverage. Add data only when it is valid for the
-study; do not duplicate or synthesize records merely to suppress a warning.
+Add data only when it is valid for the study; do not duplicate or synthesize records
+merely to suppress a warning.
 
 If the page reports that it could not create a session-disjoint split, inspect distinct
 session IDs per class. A class represented by only one session cannot appear on both

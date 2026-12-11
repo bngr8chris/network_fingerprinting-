@@ -28,6 +28,15 @@ COLUMN_ALIASES = {
     ),
     "burst_count": ("num_bursts",),
 }
+PACKET_SIZE_COMPARISON_COLUMNS = (
+    "payload_length",
+    "frame_length",
+    "wire_length",
+    "captured_length",
+    "packet_size",
+    "size",
+    "length",
+)
 
 
 def normalize_network_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -40,6 +49,80 @@ def normalize_network_columns(frame: pd.DataFrame) -> pd.DataFrame:
             if source:
                 normalized[canonical] = normalized[source]
     return normalized
+
+
+def choose_packet_size_comparison_column(
+    frame: pd.DataFrame,
+    random_seed: int = 42,
+) -> str | None:
+    """Choose a reproducible available packet-size-like column other than packet_length."""
+    candidates = [
+        column
+        for column in PACKET_SIZE_COMPARISON_COLUMNS
+        if column in frame
+        and pd.to_numeric(frame[column], errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+        .notna()
+        .any()
+    ]
+    if not candidates:
+        return None
+    return str(np.random.default_rng(random_seed).choice(candidates))
+
+
+def summarize_packet_timing(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return packet inter-arrival samples and elapsed-time summaries by capture."""
+    if frame.empty or "timestamp" not in frame:
+        return pd.DataFrame(), pd.DataFrame()
+
+    timing = frame.copy()
+    timing["_timestamp"] = pd.to_numeric(timing["timestamp"], errors="coerce")
+    timing["_timestamp"] = timing["_timestamp"].where(
+        np.isfinite(timing["_timestamp"])
+    )
+    timing = timing.dropna(subset=["_timestamp"])
+    if timing.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    if "file_name" in timing:
+        capture_names = timing["file_name"].fillna("Unknown").astype(str)
+    else:
+        capture_names = pd.Series("All packets", index=timing.index)
+    if "dataset_id" in timing:
+        capture_names = (
+            timing["dataset_id"].astype(str) + " — " + capture_names
+        )
+    timing["_capture"] = capture_names
+    timing = timing.sort_values(["_capture", "_timestamp"])
+    derived_iat = timing.groupby("_capture", sort=False)["_timestamp"].diff()
+    if "iat" in timing:
+        observed_iat = pd.to_numeric(timing["iat"], errors="coerce")
+        timing["_interarrival"] = observed_iat.where(
+            np.isfinite(observed_iat), derived_iat
+        )
+    else:
+        timing["_interarrival"] = derived_iat
+    timing["_positive_interarrival"] = timing["_interarrival"].where(
+        timing["_interarrival"].gt(0)
+    )
+    timing["_elapsed_seconds"] = timing["_timestamp"] - timing.groupby(
+        "_capture", sort=False
+    )["_timestamp"].transform("min")
+
+    summaries = (
+        timing.groupby("_capture", as_index=False, sort=False)
+        .agg(
+            packets=("_timestamp", "size"),
+            start_timestamp=("_timestamp", "min"),
+            end_timestamp=("_timestamp", "max"),
+            mean_interarrival_seconds=("_positive_interarrival", "mean"),
+            median_interarrival_seconds=("_positive_interarrival", "median"),
+        )
+    )
+    summaries["elapsed_seconds"] = (
+        summaries["end_timestamp"] - summaries["start_timestamp"]
+    )
+    return timing, summaries
 
 
 def profile_traffic_flows(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict]:

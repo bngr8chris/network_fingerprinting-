@@ -12,13 +12,18 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from src.analysis import normalize_network_columns, profile_traffic_flows
+from src.analysis import (
+    choose_packet_size_comparison_column,
+    normalize_network_columns,
+    profile_traffic_flows,
+    summarize_packet_timing,
+)
 from src.database import ResearchDatabase
 from src.extraction import extract_pcap, iter_archive_files, is_supported
 from src.kaggle import parse_kaggle_resource
 from src.models import (
     FEATURE_COLUMNS, evaluate_packet_random_forest, evaluate_random_forest,
-    run_open_world, run_open_world_packets, split_by_session,
+    run_open_world_packets, split_by_session,
 )
 
 
@@ -491,171 +496,273 @@ def render_formula_profile(frame, show_details=False):
     return profiled, summary
 
 
-def render_rq_data_analysis(frame, page):
+def render_rq_data_analysis(frame, page, packet_frame=None):
     rq_code = page.split(" - ", maxsplit=1)[0]
-    st.subheader(f"{page}: dataset-specific analysis")
+    packet_frame = packet_frame if packet_frame is not None else pd.DataFrame()
+    stories = {
+        "RQ1": (
+            "RQ1 — Packet-size relationship",
+            "Compare packet travel-time gaps with packet length and one reproducibly "
+            "selected size-like column. This is the focused three-column baseline.",
+        ),
+        "RQ2": (
+            "RQ2 — Packet timing and capture duration",
+            "Follow packet inter-arrival gaps inside each capture, then compare the "
+            "first-to-last observed duration across captures.",
+        ),
+        "RQ3": (
+            "RQ3 — Predictions and uncertainty risk",
+            "Hold application classes out as unknown, inspect packet predictions, "
+            "and quantify model uncertainty without presenting it as calibrated error risk.",
+        ),
+    }
+    story_title, story_intro = stories.get(
+        rq_code, (page, "Packet-level research analysis.")
+    )
+    st.subheader(story_title)
+    st.write(story_intro)
 
     if rq_code == "RQ1":
-        grouping = (
-            "session_id"
-            if "session_id" in frame and frame["session_id"].notna().any()
-            else "file_name"
+        if packet_frame.empty:
+            st.info("RQ1 needs extracted packet rows for its three-column comparison.")
+            return
+        random_column = choose_packet_size_comparison_column(
+            packet_frame, random_seed=42 + sum(selected_dataset_ids())
         )
-        if grouping in frame:
-            session_summary = (
-                frame.assign(_session=frame[grouping].fillna("Unknown").astype(str))
-                .groupby("_session", as_index=False)
-                .agg(
-                    **{
-                        "Flow rows": ("_session", "size"),
-                        "Distinct applications": (
-                            "application",
-                            "nunique",
-                        ) if "application" in frame else ("_session", "nunique"),
-                    }
-                )
-                .sort_values("Flow rows", ascending=False)
-                .head(40)
+        if random_column is None:
+            st.info(
+                "RQ1 needs an additional numeric size-like column, such as "
+                "payload_length, alongside packet_length and iat."
             )
-            st.plotly_chart(
-                px.bar(
-                    session_summary,
-                    x="_session",
-                    y="Flow rows",
-                    color="Distinct applications",
-                    title="RQ1 session-held-out coverage",
-                    labels={"_session": grouping.replace("_", " ").title()},
-                ),
-                use_container_width=True,
+            return
+        columns = ["iat", "packet_length"]
+        columns.append(random_column)
+        if any(column not in packet_frame for column in columns):
+            st.warning(
+                "RQ1 needs packet inter-arrival time, packet length, and one available "
+                "size-like comparison column."
             )
-            st.caption(
-                "RQ1 holds complete sessions out of training. This chart checks the "
-                "number of flows and class coverage available in each split unit."
-            )
-        else:
-            st.info("RQ1 session coverage is unavailable because the data has no session or source-file identifiers.")
+            return
+        comparison = packet_frame[columns].apply(
+            pd.to_numeric, errors="coerce"
+        ).replace([np.inf, -np.inf], np.nan).dropna()
+        if comparison.empty:
+            st.info("RQ1 found no complete numeric packet rows for these columns.")
+            return
+        st.write(
+            f"RQ1 compares **inter-arrival time**, **packet length**, and the "
+            f"seeded selection **{random_column}** using {len(comparison):,} packets."
+        )
+        chart_frame = comparison.sample(
+            n=min(len(comparison), 5000), random_state=42
+        )
+        hover_columns = [
+            column for column in ("application", "file_name")
+            if column in packet_frame
+        ]
+        if hover_columns:
+            chart_frame = chart_frame.join(packet_frame[hover_columns])
+        st.plotly_chart(
+            px.scatter(
+                chart_frame,
+                x="iat",
+                y="packet_length",
+                color=random_column,
+                hover_data=hover_columns,
+                labels={
+                    "iat": "Packet inter-arrival time (seconds)",
+                    "packet_length": "Packet length (bytes)",
+                    random_column: f"Selected size-like column: {random_column}",
+                },
+                title=f"RQ1 — packet length vs travel-time gap, colored by {random_column}",
+            ),
+            use_container_width=True,
+        )
+        correlation = comparison.corr(method="spearman")
+        st.plotly_chart(
+            px.imshow(
+                correlation,
+                text_auto=".2f",
+                color_continuous_scale="RdBu",
+                zmin=-1,
+                zmax=1,
+                title="RQ1 — rank correlation across the three selected columns",
+            ),
+            use_container_width=True,
+        )
+        size_column = columns[2]
+        st.latex(
+            r"\Delta t_i=t_i-t_{i-1},\qquad "
+            r"\rho_s(X,Y)=\operatorname{Spearman}(X,Y)"
+        )
+        st.caption(
+            f"The third column is selected reproducibly from available size-like "
+            f"packet columns (seed {42 + sum(selected_dataset_ids())}); here it is "
+            f"`{size_column}`. Rank correlations describe association, not causation. "
+            "The scatter uses at most 5,000 deterministic sample points."
+        )
         return
 
     if rq_code == "RQ2":
-        if "environment" in frame and frame["environment"].notna().any():
-            summary = (
-                frame["environment"].fillna("Unknown").astype(str)
-                .value_counts().rename_axis("Environment")
-                .reset_index(name="Flow rows")
+        timing, summary = summarize_packet_timing(packet_frame)
+        if timing.empty or summary.empty:
+            st.info("RQ2 needs packet timestamps to review travel-time gaps and capture duration.")
+            return
+        travel_times = timing[
+            timing["_interarrival"].gt(0)
+            & np.isfinite(timing["_interarrival"])
+        ]
+        if travel_times.empty:
+            st.info("RQ2 has timestamps but no positive packet inter-arrival gaps.")
+            return
+        capture_order = summary.sort_values(
+            "packets", ascending=False
+        ).head(20)["_capture"]
+        travel_times = travel_times[travel_times["_capture"].isin(capture_order)]
+        if len(travel_times) > 10000:
+            travel_times = travel_times.sample(n=10000, random_state=42)
+        capture_summary = summary[summary["_capture"].isin(capture_order)]
+        if "protocol" in travel_times:
+            protocol_mix = (
+                travel_times["protocol"].fillna("OTHER").astype(str)
+                .value_counts()
+                .rename_axis("Protocol")
+                .reset_index(name="Positive packet gaps")
             )
-            if "application" in frame:
-                classes = (
-                    frame.groupby("environment")["application"]
-                    .nunique().rename("Application classes")
-                )
-                summary["Application classes"] = summary["Environment"].map(classes)
             st.plotly_chart(
-                px.bar(
-                    summary,
-                    x="Environment",
-                    y="Flow rows",
-                    color="Application classes" if "Application classes" in summary else None,
-                    title="RQ2 environment and class coverage",
+                px.pie(
+                    protocol_mix,
+                    names="Protocol",
+                    values="Positive packet gaps",
+                    hole=0.35,
+                    title="RQ2 — protocol share of observed packet travel-time gaps",
                 ),
                 use_container_width=True,
             )
-            st.caption(
-                "RQ2 tests transfer to a held-out environment and scores only classes "
-                "shared between train and test environments."
+        st.write(
+            f"RQ2 reviews {len(travel_times):,} positive packet travel-time gaps "
+            f"across {len(capture_summary):,} captures."
+        )
+        scatter_columns = [
+            column for column in (
+                "_capture", "_elapsed_seconds", "_interarrival",
+                "packet_length", "payload_length", "protocol",
             )
+            if column in travel_times
+        ]
+        travel_scatter = travel_times[scatter_columns].copy()
+        if "packet_length" in travel_scatter:
+            x_column = "packet_length"
+            x_label = "Packet length (bytes)"
         else:
-            st.info("Environment metadata is missing; the fallback chart is source-file coverage, not an environment score.")
-            if "file_name" in frame:
-                source_counts = (
-                    frame["file_name"].fillna("Unknown").astype(str)
-                    .value_counts().head(40).rename_axis("Source file")
-                    .reset_index(name="Flow rows")
-                )
-                st.plotly_chart(
-                    px.bar(source_counts, x="Source file", y="Flow rows", title="RQ2 source-file coverage (environment missing)"),
-                    use_container_width=True,
-                )
+            x_column = "_elapsed_seconds"
+            x_label = "Elapsed time in capture (seconds)"
+        if len(travel_scatter) > 10000:
+            travel_scatter = travel_scatter.sample(n=10000, random_state=42)
+        hover_columns = [
+            column for column in (
+                "_capture", "_elapsed_seconds", "payload_length", "protocol",
+            )
+            if column in travel_scatter and column != x_column
+        ]
+        scatter_labels = {
+            "_capture": "Capture",
+            "_elapsed_seconds": "Elapsed time in capture (seconds)",
+            "_interarrival": "Packet travel-time gap / inter-arrival (seconds)",
+            "packet_length": "Packet length (bytes)",
+            "payload_length": "Payload length (bytes)",
+            "protocol": "Transport protocol",
+        }
+        st.plotly_chart(
+            px.scatter(
+                travel_scatter,
+                x=x_column,
+                y="_interarrival",
+                color="protocol" if "protocol" in travel_scatter else "_capture",
+                hover_data=hover_columns,
+                labels=scatter_labels,
+                title="RQ2 — compare packet travel-time gaps with labeled packet columns",
+            ),
+            use_container_width=True,
+        )
+        st.plotly_chart(
+            px.box(
+                travel_times,
+                x="_capture",
+                y="_interarrival",
+                points=False,
+                labels={
+                    "_capture": "Capture",
+                    "_interarrival": "Inter-arrival time (seconds)",
+                },
+                title="RQ2 — packet travel-time gaps by capture",
+            ),
+            use_container_width=True,
+        )
+        st.plotly_chart(
+            px.bar(
+                capture_summary.sort_values("elapsed_seconds", ascending=False),
+                x="_capture",
+                y="elapsed_seconds",
+                hover_data=["packets", "mean_interarrival_seconds"],
+                labels={
+                    "_capture": "Capture",
+                    "elapsed_seconds": "Total observed capture time (seconds)",
+                },
+                title="RQ2 — overall observed capture duration",
+            ),
+            use_container_width=True,
+        )
+        st.latex(
+            r"\Delta t_i=t_i-t_{i-1},\qquad "
+            r"T_c=\max_{i\in c}(t_i)-\min_{i\in c}(t_i)"
+        )
+        st.caption(
+            "Packet travel time here means the gap between adjacent captured packet "
+            "timestamps (inter-arrival time), not one-way latency or round-trip time. "
+            "The scatter explicitly labels its columns and compares each gap with "
+            f"{x_label.lower()}; hover values include capture, elapsed time, payload "
+            "length, and protocol when present. Overall time is each capture's "
+            "first-to-last observed packet span."
+        )
         return
 
     if rq_code == "RQ3":
         labels = (
-            frame["application"].fillna("Unlabeled").astype(str)
-            if "application" in frame
-            else pd.Series(["Unlabeled"] * len(frame), index=frame.index)
+            packet_frame["application"].dropna().astype(str)
+            if "application" in packet_frame
+            else pd.Series(dtype=str)
         )
+        if labels.empty and "application" in frame:
+            st.info("No labeled packet rows matched; showing flow-label coverage only.")
+            labels = frame["application"].dropna().astype(str)
+        if labels.empty:
+            st.info("RQ3 prediction risk needs packet rows with labels inherited from flows.")
+            return
         class_counts = (
             labels.value_counts().rename_axis("Application label")
-            .reset_index(name="Flow rows")
+            .reset_index(name="Packet rows")
         )
         st.plotly_chart(
             px.bar(
                 class_counts,
                 x="Application label",
-                y="Flow rows",
-                title="RQ3 known/held-out class coverage",
+                y="Packet rows",
+                title="RQ3 — packet-label coverage before open-world prediction",
             ),
             use_container_width=True,
         )
-        st.caption(
-            "RQ3 holds selected labeled classes out as unknown. Unlabeled flows are "
-            "not treated as ground-truth unknown applications."
+        st.latex(
+            r"c_i=\max_k p(y=k\mid x_i),\qquad "
+            r"r_i=1-c_i,\qquad "
+            r"\mathrm{reject}_i=\mathbf{1}[c_i<\tau]"
         )
-        return
-
-    if rq_code == "RQ4":
-        if "concurrency" in frame and frame["concurrency"].notna().any():
-            counts = pd.to_numeric(frame["concurrency"], errors="coerce").dropna()
-            concurrency_summary = (
-                counts.value_counts().sort_index().rename_axis("Active applications")
-                .reset_index(name="Flow rows")
-            )
-            st.plotly_chart(
-                px.bar(
-                    concurrency_summary,
-                    x="Active applications",
-                    y="Flow rows",
-                    title="RQ4 flows by recorded concurrency",
-                ),
-                use_container_width=True,
-            )
-            st.caption("RQ4 compares 1–2 active applications with 3 or more using recorded concurrency metadata.")
-        else:
-            st.info("Concurrency metadata is missing; this packet-count view is descriptive only and does not replace the RQ4 split.")
-            if "packet_count" in frame:
-                st.plotly_chart(
-                    px.histogram(frame, x="packet_count", nbins=30, title="RQ4 available flow packet-count distribution"),
-                    use_container_width=True,
-                )
-        return
-
-    if rq_code == "RQ5":
-        if "bandwidth_mbps" in frame and frame["bandwidth_mbps"].notna().any():
-            bandwidth = pd.to_numeric(frame["bandwidth_mbps"], errors="coerce")
-            groups = pd.Series("Unclassified", index=frame.index, dtype="object")
-            groups.loc[bandwidth < 10] = "Low (<10 Mbps)"
-            groups.loc[bandwidth.between(10, 50, inclusive="both")] = "Medium (10–50 Mbps)"
-            groups.loc[bandwidth > 50] = "High (>50 Mbps)"
-            band_counts = (
-                groups.value_counts().rename_axis("Bandwidth group")
-                .reset_index(name="Flow rows")
-            )
-            st.plotly_chart(
-                px.bar(
-                    band_counts,
-                    x="Bandwidth group",
-                    y="Flow rows",
-                    title="RQ5 measured bandwidth-group coverage",
-                ),
-                use_container_width=True,
-            )
-            st.caption("RQ5 evaluates the low, medium, and high bands only when numeric Mbps metadata is available.")
-        else:
-            st.info("Bandwidth metadata is missing; this flow-duration view is descriptive only and does not replace the RQ5 comparison.")
-            if "flow_duration" in frame:
-                st.plotly_chart(
-                    px.histogram(frame, x="flow_duration", nbins=30, title="RQ5 available flow-duration distribution"),
-                    use_container_width=True,
-                )
+        st.caption(
+            "RQ3 holds selected application labels out as unknown. Prediction risk is "
+            "the model's uncertainty score, 1 minus its largest class probability; "
+            "it is not a calibrated probability of error. Packet labels are inherited "
+            "from matched flows."
+        )
 
 
 def render_confusion_matrix(metrics, title):
@@ -665,22 +772,93 @@ def render_confusion_matrix(metrics, title):
         return
     if len(labels) != matrix.shape[0]:
         labels = [str(index) for index in range(matrix.shape[0])]
+    sample_label = (
+        "Packets" if metrics.get("analysis_unit") == "packet" else "Flow rows"
+    )
     figure = px.imshow(
         matrix,
         x=labels,
         y=labels,
         text_auto=True,
         color_continuous_scale="Blues",
-        labels={"x": "Predicted class", "y": "Actual class", "color": "Flow rows"},
+        labels={"x": "Predicted class", "y": "Actual class", "color": sample_label},
         title=title,
     )
     st.plotly_chart(figure, use_container_width=True)
+
+
+def render_packet_risk(metrics, title):
+    histogram = metrics.get("packet_risk_histogram")
+    by_prediction = metrics.get("packet_risk_by_prediction")
+    if metrics.get("analysis_unit") != "packet":
+        return
+    st.markdown(f"**Prediction confidence and risk — {title}**")
+    if isinstance(by_prediction, list) and by_prediction:
+        prediction_frame = pd.DataFrame(by_prediction)
+        st.plotly_chart(
+            px.bar(
+                prediction_frame,
+                x="predicted_label",
+                y="packets",
+                labels={
+                    "predicted_label": "Predicted application / rejection",
+                    "packets": "Packets",
+                },
+                title=f"{title} — packet prediction counts",
+            ),
+            use_container_width=True,
+        )
+    if isinstance(histogram, list) and histogram:
+        st.plotly_chart(
+            px.bar(
+                pd.DataFrame(histogram),
+                x="risk_interval",
+                y="packets",
+                labels={
+                    "risk_interval": "Uncertainty risk (1 − max class probability)",
+                    "packets": "Packets",
+                },
+                title=f"{title} — packet prediction-risk distribution",
+            ),
+            use_container_width=True,
+        )
+    if isinstance(by_prediction, list) and by_prediction:
+        st.plotly_chart(
+            px.bar(
+                pd.DataFrame(by_prediction),
+                x="predicted_label",
+                y="mean_risk",
+                color="high_risk_packet_share",
+                hover_data=["packets", "mean_confidence"],
+                labels={
+                    "predicted_label": "Predicted application / rejection",
+                    "mean_risk": "Mean uncertainty risk",
+                    "high_risk_packet_share": "Share above rejection cutoff",
+                },
+                title=f"{title} — mean packet risk by predicted class",
+            ),
+            use_container_width=True,
+        )
+    if isinstance(metrics.get("mean_prediction_risk"), (int, float)):
+        st.metric(
+            "Mean packet uncertainty risk",
+            f"{float(metrics['mean_prediction_risk']):.3f}",
+            help="1 − maximum Random Forest class probability; not a calibrated error probability.",
+        )
+    st.caption(
+        "Risk is an uncertainty indicator, not a calibrated probability that a packet "
+        "is misclassified. Packets above the configured rejection cutoff are rejected "
+        "as UNKNOWN."
+    )
 
 
 def save_packet_experiment(name, rq, configuration, result, metrics=None):
     metrics = metrics or result.metrics
     packet_configuration = {
         **configuration,
+        "dataset_ids": configuration.get(
+            "dataset_ids", selected_dataset_ids()
+        ),
         "analysis_unit": "packet",
         "split_group": "session_id with source-file fallback",
         "feature_columns": metrics.get("feature_columns", []),
@@ -700,6 +878,8 @@ def save_packet_experiment(name, rq, configuration, result, metrics=None):
         "same train or test partition."
     )
     render_packet_activity(metrics, name)
+    if rq == "RQ3":
+        render_packet_risk(metrics, name)
     render_feature_importance(metrics, name)
     render_confusion_matrix(metrics, f"{name} — packet-level confusion matrix")
     render_experiment_formulas(
@@ -754,68 +934,6 @@ def render_packet_activity(metrics, title):
     )
 
 
-def save_tier_comparison(outcomes, rq):
-    comparison_metrics = {
-        outcome["tier"]: float(outcome["metrics"]["macro_f1"])
-        for outcome in outcomes
-    }
-    if not comparison_metrics:
-        return
-    low_score = next(
-        (
-            score for group, score in comparison_metrics.items()
-            if group.startswith("Low")
-        ),
-        None,
-    )
-    high_score = next(
-        (
-            score for group, score in comparison_metrics.items()
-            if group.startswith("High")
-        ),
-        None,
-    )
-    for outcome in outcomes:
-        metrics = outcome["metrics"]
-        metrics["comparison_metrics"] = comparison_metrics
-        if rq == "RQ4":
-            metrics["comparison_delta_macro_f1"] = (
-                high_score - low_score
-                if low_score is not None and high_score is not None
-                else None
-            )
-        else:
-            metrics["comparison_deltas"] = (
-                {
-                    group: score - low_score
-                    for group, score in comparison_metrics.items()
-                    if not group.startswith("Low")
-                }
-                if low_score is not None
-                else {}
-            )
-
-        if outcome["analysis_unit"] == "packet":
-            save_packet_experiment(
-                outcome["name"],
-                rq,
-                outcome["configuration"],
-                outcome["result"],
-                metrics,
-            )
-        else:
-            db.save_experiment(
-                outcome["name"],
-                rq,
-                outcome["result"].model_name,
-                outcome["configuration"],
-                metrics,
-                outcome["result"].predictions.tolist(),
-            )
-            render_feature_importance(metrics, outcome["name"])
-            render_experiment_formulas(metrics, "classification", rq)
-
-
 def render_feature_importance(metrics, title):
     importance = metrics.get("feature_importance")
     if not isinstance(importance, list) or not importance:
@@ -857,6 +975,8 @@ def render_feature_importance(metrics, title):
 
 def render_saved_experiment_chart(metrics, rq, title):
     render_packet_activity(metrics, title)
+    if rq == "RQ3":
+        render_packet_risk(metrics, title)
     render_feature_importance(metrics, title)
     profile_counts = metrics.get("profile_counts")
     if isinstance(profile_counts, dict) and profile_counts:
@@ -930,33 +1050,6 @@ def render_saved_experiment_chart(metrics, rq, title):
             )
             return "open_world"
 
-    if rq == "RQ4" and isinstance(metrics.get("macro_f1"), (int, float)):
-        figure = go.Figure(go.Indicator(
-            mode="gauge+number",
-            value=float(metrics["macro_f1"]),
-            title={"text": str(metrics.get("concurrency_group", "Macro F1"))},
-            gauge={"axis": {"range": [0, 1]}, "bar": {"color": "#54e6a6"}},
-        ))
-        figure.update_layout(title=f"{title} — concurrency result")
-        st.plotly_chart(figure, use_container_width=True)
-        return "classification"
-
-    if rq == "RQ5" and isinstance(metrics.get("macro_f1"), (int, float)):
-        bandwidth_group = str(metrics.get("bandwidth_group", "Bandwidth group"))
-        figure = px.scatter(
-            pd.DataFrame([{
-                "Bandwidth group": bandwidth_group,
-                "Macro F1": float(metrics["macro_f1"]),
-            }]),
-            x="Bandwidth group",
-            y="Macro F1",
-            range_y=[0, 1],
-            title=f"{title} — bandwidth sensitivity",
-        )
-        figure.update_traces(marker={"size": 18})
-        st.plotly_chart(figure, use_container_width=True)
-        return "classification"
-
     matrix = np.asarray(metrics.get("confusion_matrix", []))
     if matrix.ndim == 2 and matrix.shape[0] > 0 and matrix.shape[0] == matrix.shape[1]:
         render_confusion_matrix(metrics, f"{title} — confusion matrix")
@@ -985,9 +1078,22 @@ def render_saved_experiment_chart(metrics, rq, title):
 def render_experiment_formulas(metrics, formula_type, rq=None):
     st.markdown("**Formulas used for this experiment**")
     if metrics.get("analysis_unit") == "packet":
+        feature_symbols = {
+            "packet_length": r"L_p",
+            "payload_length": r"B_p",
+            "iat": r"\Delta t_p",
+            "direction": r"d_p",
+            "protocol_tcp": r"\mathbf{1}_{TCP}",
+            "protocol_udp": r"\mathbf{1}_{UDP}",
+            "protocol_other": r"\mathbf{1}_{OTHER}",
+        }
+        selected_features = [
+            feature_symbols[column]
+            for column in metrics.get("feature_columns", [])
+            if column in feature_symbols
+        ]
         st.latex(
-            r"x_p=[L_p,B_p,\Delta t_p,d_p,"
-            r"\mathbf{1}_{TCP},\mathbf{1}_{UDP},\mathbf{1}_{OTHER}]"
+            r"x_p=[" + ",".join(selected_features) + r"]"
         )
         st.latex(
             r"\bar L_a=\frac{1}{N_a}\sum_{p\in a}L_p,"
@@ -995,9 +1101,9 @@ def render_experiment_formulas(metrics, formula_type, rq=None):
             r"\frac{\#\{p\in a:d_p=1\}}{N_a}"
         )
         st.caption(
-            "Each labeled packet is one sample. Packet length, payload length, "
-            "inter-arrival time, direction, and transport indicators are used; "
-            "addresses, ports, timestamps, and flow identifiers are excluded."
+            "Each labeled packet is one sample. Model inputs are the selected feature "
+            f"columns: {', '.join(metrics.get('feature_columns', []))}. Addresses, "
+            "ports, timestamps, and flow identifiers are excluded."
         )
     if formula_type == "formula":
         st.latex(
@@ -1083,52 +1189,6 @@ def render_experiment_formulas(metrics, formula_type, rq=None):
         )
         return
 
-    if rq in {"RQ4", "RQ5"}:
-        comparison_metrics = metrics.get("comparison_metrics", {})
-        st.markdown(
-            "**RQ4: concurrency-tier comparison**"
-            if rq == "RQ4"
-            else "**RQ5: bandwidth-band comparison**"
-        )
-        for group, score in comparison_metrics.items():
-            st.latex(
-                r"F_{1,\mathrm{macro}}("
-                + str(group).replace("_", r"\ ")
-                + r")=" + f"{float(score):.4f}"
-            )
-        if rq == "RQ4":
-            st.latex(
-                r"\Delta_{\mathrm{concurrency}}="
-                r"F_{1,\mathrm{high}}-F_{1,\mathrm{low}}"
-                r"=" + (
-                    f"{float(metrics['comparison_delta_macro_f1']):.4f}"
-                    if isinstance(metrics.get("comparison_delta_macro_f1"), (int, float))
-                    else r"\mathrm{not\ available}"
-                )
-            )
-            st.caption(
-                "The delta compares high (3+) with low (1–2) active-app groups using "
-                "the run's own labels and held-out sessions."
-            )
-        else:
-            st.latex(
-                r"\Delta_{\mathrm{band},b}="
-                r"F_{1,b}-F_{1,\mathrm{low}}"
-                r" \quad (b\in\{\mathrm{medium},\mathrm{high}\})"
-            )
-            for group, delta in metrics.get("comparison_deltas", {}).items():
-                st.latex(
-                    r"\Delta_{\mathrm{band}}("
-                    + str(group).replace("_", r"\ ")
-                    + r")=" + f"{float(delta):.4f}"
-                )
-            st.caption(
-                "Each bandwidth-band score uses its own session-held-out subset. "
-                "Compare bands only when their class coverage and packet/flow counts "
-                "are adequate."
-            )
-        return
-
     if formula_type == "open_world" or rq == "RQ3":
         sample_unit = (
             "packets"
@@ -1158,9 +1218,29 @@ def render_experiment_formulas(metrics, formula_type, rq=None):
             r"F_{1,\mathrm{macro}}="
             r"\frac{1}{K}\sum_{k=1}^{K}\frac{2P_kR_k}{P_k+R_k}"
         )
+        if metrics.get("analysis_unit") == "packet":
+            st.latex(
+                r"\bar r=\frac{1}{N}\sum_{i=1}^{N}"
+                r"\left(1-\max_k p(y=k\mid x_i)\right)"
+                + (
+                    f"={float(metrics['mean_prediction_risk']):.4f}"
+                    if isinstance(metrics.get("mean_prediction_risk"), (int, float))
+                    else ""
+                )
+            )
+            st.latex(
+                r"\mathrm{High\ risk\ share}="
+                r"\frac{\#\{i:r_i>1-\tau\}}{N}"
+                + (
+                    f"={float(metrics['high_risk_packet_share']):.4f}"
+                    if isinstance(metrics.get("high_risk_packet_share"), (int, float))
+                    else ""
+                )
+            )
         st.caption(
             "Open-world Macro F1 is the class-wise F1 average over known and UNKNOWN "
-            f"labels; the two rates use unseen and known test {sample_unit} respectively."
+            f"labels; the two rates use unseen and known test {sample_unit} respectively. "
+            "The confidence-derived risk is an uncertainty proxy, not a calibrated error probability."
         )
         return
 
@@ -1195,9 +1275,7 @@ pages = [
     "Research Overview", "Dataset Explorer", "Network Trace Analysis",
     "Network Fingerprinting", "Packet Extraction",
     "RQ1 - Controlled Evaluation", "RQ2 - Cross-Environment",
-    "RQ3 - Open-World", "RQ4 - Traffic Concurrency",
-    "RQ5 - Bandwidth Sensitivity", "Full Evaluation",
-    "Research Sources and Methodology",
+    "RQ3 - Open-World", "Full Evaluation", "Methodology", "Conclusion",
 ]
 st.sidebar.title("Research Laboratory")
 requested_view = st.query_params.get("view", "")
@@ -1207,7 +1285,10 @@ requested_pages = {
     "results": "Full Evaluation",
 }
 default_page = requested_pages.get(requested_view, pages[0])
-if "navigation" not in st.session_state:
+if (
+    "navigation" not in st.session_state
+    or st.session_state.navigation not in pages
+):
     st.session_state.navigation = default_page
 page = st.sidebar.radio("Navigation", pages, key="navigation")
 st.sidebar.caption("Use the navigation menu or the overview shortcuts to open each analysis.")
@@ -1233,6 +1314,11 @@ st.sidebar.multiselect(
     key="dataset_selector",
 )
 st.session_state.selected_dataset_ids = selected_dataset_ids()
+active_dataset_ids = tuple(st.session_state.selected_dataset_ids)
+if st.session_state.get("_active_dataset_ids") != active_dataset_ids:
+    st.session_state.pop("_flow_frame_cache", None)
+    st.session_state.pop("_packet_frame_cache", None)
+    st.session_state._active_dataset_ids = active_dataset_ids
 st.session_state.dataset_id = (
     st.session_state.selected_dataset_ids[0]
     if len(st.session_state.selected_dataset_ids) == 1
@@ -1347,11 +1433,32 @@ if page == "Research Overview":
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("**Research objectives**")
-        st.markdown("- Reconstruct bidirectional encrypted traffic flows\n- Compare RF, 1D-CNN, and an adapted FOAP-inspired method\n- Measure cross-environment, open-world, concurrency, and bandwidth effects")
+        st.markdown(
+            "- Trace packet sizes, directions, protocols, and inter-arrival times\n"
+            "- Compare packet-level and flow-level Random Forest results\n"
+            "- Measure environment transfer and open-world prediction uncertainty"
+        )
     with c2:
         st.markdown("**Research questions**")
-        st.markdown("- RQ1: closed-world accuracy and efficiency\n- RQ2: cross-environment generalization\n- RQ3: unseen application detection\n- RQ4: concurrent traffic\n- RQ5: bandwidth sensitivity")
+        st.markdown(
+            "- RQ1: packet-size and inter-arrival comparison\n"
+            "- RQ2: packet travel-time gaps and total capture duration\n"
+            "- RQ3: open-world packet predictions and confidence-risk"
+        )
     st.info("All experimentally reproduced metrics are generated only from processed data and saved model runs.")
+    link_columns = st.columns(2)
+    link_columns[0].button(
+        "Open packet methodology",
+        use_container_width=True,
+        on_click=navigate_to,
+        args=("Methodology",),
+    )
+    link_columns[1].button(
+        "Open dataset conclusion",
+        use_container_width=True,
+        on_click=navigate_to,
+        args=("Conclusion",),
+    )
 
 elif page == "Dataset Explorer":
     tabs = st.tabs(["Sources", "Kaggle API", "Upload / directory", "Inventory", "Quality"])
@@ -1624,52 +1731,21 @@ elif page in {"Network Fingerprinting", "Packet Extraction"}:
 
 elif page.startswith("RQ"):
     df = page_flows
-    if not df.empty:
-        render_rq_data_analysis(df, page)
-    st.write(
-        f"{page} uses its own split rule and required metadata. It saves measured "
-        "supervised metrics only when the selected datasets provide the required labels "
-        "and experimental fields. Formula profiles are exploratory, not a substitute score."
+    labeled_packet_df = load_labeled_packets()
+    packet_analysis_df = (
+        labeled_packet_df if not labeled_packet_df.empty else page_packets
     )
-    formula_results, formula_summary = (
-        render_formula_profile(df) if not df.empty else (None, None)
-    )
-    if formula_results is not None and formula_summary is not None:
-        rq_code = page.split(" - ", maxsplit=1)[0]
-        if st.button(
-            "Save formula-based exploratory result",
-            key=f"{rq_code}_formula_result",
-        ):
-            # Store the relative tier counts and per-flow tier names, but do not write
-            # accuracy-like fields: formula tiers have no ground-truth prediction target.
-            db.save_experiment(
-                f"{page} formula profile",
-                f"{rq_code} formula",
-                "Dataset-relative traffic profile (not a classifier)",
-                {
-                    "dataset_ids": selected_dataset_ids(),
-                    "feature_columns": formula_summary["feature_columns"],
-                    "profile_scope": "relative ranks within the currently loaded dataset",
-                },
-                {
-                    "flow_count": formula_summary["flow_count"],
-                    "profiled_flow_count": formula_summary["profiled_flow_count"],
-                    "unprofiled_flow_count": formula_summary["unprofiled_flow_count"],
-                    "label_count": formula_summary["label_count"],
-                    "profile_counts": formula_summary["profile_counts"],
-                },
-                formula_results["formula_traffic_profile"].fillna("Unprofiled").astype(str).tolist(),
-            )
-            st.success("Formula-based exploratory result saved; it is not an accuracy score.")
+    render_rq_data_analysis(df, page, packet_analysis_df)
     if df.empty:
         st.info(
-            "No flow rows are available. Load a PCAP or CSV with at least three "
-            "numeric networking features; labels are not required for formula profiles."
+            "No flow rows are available for supervised experiments. Load labeled "
+            "captures to compare application predictions."
         )
     elif "application" not in df.columns or df["application"].notna().sum() == 0:
         st.warning(
-            "Formula-based profiles above do not require labels. Supervised RQ metrics "
-            "require application labels; malware/benign is not an application identity label."
+            "The packet charts above are descriptive and do not require labels. "
+            "Supervised RQ metrics require application labels; malware/benign is not "
+            "an application identity label."
         )
     else:
         if page.startswith("RQ1"):
@@ -1684,7 +1760,8 @@ elif page.startswith("RQ"):
                     )
                     db.save_experiment(
                         "RQ1 session-held-out baseline", "RQ1", "Random Forest",
-                        {"random_seed": 42, "n_estimators": trees,
+                        {"dataset_ids": selected_dataset_ids(),
+                         "random_seed": 42, "n_estimators": trees,
                          "train_sessions": int(train_df["session_id"].nunique()) if "session_id" in train_df else len(train_df),
                          "test_sessions": int(test_df["session_id"].nunique()) if "session_id" in test_df else len(test_df)},
                         result.metrics, result.predictions.tolist(),
@@ -1698,7 +1775,7 @@ elif page.startswith("RQ"):
                         result.metrics, "RQ1 session-held-out confusion matrix"
                     )
                     render_experiment_formulas(result.metrics, "classification", "RQ1")
-                    packet_df = load_labeled_packets()
+                    packet_df = labeled_packet_df
                     if packet_df.empty:
                         st.info(
                             "No packet rows could be matched to labeled flows; "
@@ -1706,8 +1783,28 @@ elif page.startswith("RQ"):
                         )
                     else:
                         try:
+                            size_column = choose_packet_size_comparison_column(
+                                packet_df,
+                                random_seed=42 + sum(selected_dataset_ids()),
+                            )
+                            if size_column is None:
+                                raise ValueError(
+                                    "No additional numeric packet-size-like column "
+                                    "is available beside packet_length."
+                                )
+                            rq1_columns = ["packet_length", "iat", size_column]
+                            packet_model_columns = [
+                                column for column in (
+                                    "application", "session_id", "file_name",
+                                    *rq1_columns,
+                                )
+                                if column in packet_df
+                            ]
+                            packet_model_frame = packet_df[
+                                packet_model_columns
+                            ].copy()
                             packet_train, packet_test = split_by_session(
-                                packet_df, random_seed=42
+                                packet_model_frame, random_seed=42
                             )
                             packet_result = evaluate_packet_random_forest(
                                 packet_train, packet_test,
@@ -1716,7 +1813,11 @@ elif page.startswith("RQ"):
                             save_packet_experiment(
                                 "RQ1 session-held-out packet evaluation",
                                 "RQ1",
-                                {"random_seed": 42, "n_estimators": trees},
+                                {
+                                    "random_seed": 42,
+                                    "n_estimators": trees,
+                                    "comparison_columns": rq1_columns,
+                                },
                                 packet_result,
                             )
                         except ValueError as exc:
@@ -1751,7 +1852,8 @@ elif page.startswith("RQ"):
                                    "shared_classes": sorted(shared_labels)}
                         db.save_experiment(
                             f"RQ2 held-out {test_environment}", "RQ2", "Random Forest",
-                            {"test_environment": test_environment, "n_estimators": trees,
+                            {"dataset_ids": selected_dataset_ids(),
+                             "test_environment": test_environment, "n_estimators": trees,
                              "random_seed": 42, "shared_classes": sorted(shared_labels)},
                             metrics, result.predictions.tolist(),
                         )
@@ -1765,7 +1867,7 @@ elif page.startswith("RQ"):
                             f"RQ2 confusion matrix — held-out {test_environment}",
                         )
                         render_experiment_formulas(metrics, "classification", "RQ2")
-                        packet_df = load_labeled_packets()
+                        packet_df = labeled_packet_df
                         if packet_df.empty or "environment" not in packet_df:
                             st.info(
                                 "No packet rows with environment metadata were matched "
@@ -1832,246 +1934,84 @@ elif page.startswith("RQ"):
                     except Exception as exc:
                         st.error(str(exc))
         elif page.startswith("RQ3"):
-            # RQ3 withholds selected application labels from training, then uses the
-            # maximum Random Forest class probability to reject uncertain test predictions.
-            classes = sorted(df["application"].dropna().astype(str).unique()) if "application" in df else []
+            classes = (
+                sorted(
+                    labeled_packet_df["application"]
+                    .dropna()
+                    .astype(str)
+                    .unique()
+                )
+                if not labeled_packet_df.empty
+                and "application" in labeled_packet_df
+                else []
+            )
             if len(classes) < 3:
-                st.warning("RQ3 requires at least three application classes: known classes for training plus at least one held-out class.")
+                st.warning(
+                    "RQ3 requires matched labeled packet rows from at least three "
+                    "application classes: known classes for training plus a held-out "
+                    "class. Check that the selected PCAP dataset has extracted flows "
+                    "with application labels."
+                )
             else:
                 holdout = st.multiselect("Applications to hold out as unknown", classes)
                 threshold = st.slider("Unknown rejection threshold", 0.0, 1.0, 0.6, 0.05)
-                if st.button("Run open-world evaluation", type="primary"):
+                run_rq3 = st.button("Run open-world evaluation", type="primary")
+                if run_rq3:
                     try:
-                        result, metrics = run_open_world(
-                            df, holdout, threshold=threshold, random_seed=42
-                        )
-                        db.save_experiment(
-                            "RQ3 open-world threshold evaluation", "RQ3",
-                            "Random Forest open-set threshold",
-                            {"held_out_classes": holdout, "threshold": threshold, "random_seed": 42},
-                            metrics, result.predictions.tolist(),
-                        )
-                        st.success("RQ3 evaluation completed and saved.")
-                        st.json(metrics)
-                        render_feature_importance(
-                            metrics, "RQ3 open-world threshold evaluation"
-                        )
-                        render_confusion_matrix(
-                            metrics,
-                            "RQ3 open-world confusion matrix",
-                        )
-                        render_experiment_formulas(metrics, "open_world", "RQ3")
-                        packet_df = load_labeled_packets()
-                        if packet_df.empty:
-                            st.info(
-                                "No packet rows could be matched to labeled flows; "
-                                "the flow-level RQ3 result is still available."
+                        if not holdout:
+                            raise ValueError(
+                                "Select at least one application class to hold out as unknown."
                             )
-                        else:
-                            try:
-                                packet_result, packet_metrics = run_open_world_packets(
-                                    packet_df,
-                                    holdout,
-                                    threshold=threshold,
-                                    random_seed=42,
-                                )
-                                save_packet_experiment(
-                                    "RQ3 open-world packet evaluation",
-                                    "RQ3",
-                                    {
-                                        "held_out_classes": holdout,
-                                        "threshold": threshold,
-                                        "random_seed": 42,
-                                    },
-                                    packet_result,
-                                    packet_metrics,
-                                )
-                            except ValueError as exc:
-                                st.warning(f"Packet-level RQ3 comparison unavailable: {exc}")
-                    except Exception as exc:
+                        packet_result, packet_metrics = run_open_world_packets(
+                            labeled_packet_df,
+                            holdout,
+                            threshold=threshold,
+                            random_seed=42,
+                        )
+                        save_packet_experiment(
+                            "RQ3 open-world packet evaluation",
+                            "RQ3",
+                            {
+                                "held_out_classes": holdout,
+                                "threshold": threshold,
+                                "random_seed": 42,
+                            },
+                            packet_result,
+                            packet_metrics,
+                        )
+                        st.success("RQ3 packet evaluation completed and saved.")
+                    except ValueError as exc:
                         st.error(str(exc))
-        elif page.startswith("RQ4"):
-            # RQ4 separates flows by their recorded concurrency tier before making
-            # session-held-out splits, so each score belongs to its own subset.
-            if "concurrency" not in df or not df["concurrency"].notna().any():
-                st.warning("RQ4 requires concurrency metadata (integer active-app count), available in CSV or capture filenames such as `concurrency_3`.")
-            else:
-                concurrency = pd.to_numeric(df["concurrency"], errors="coerce")
-                if st.button("Run concurrency comparison", type="primary"):
-                    flow_outcomes = []
-                    packet_outcomes = []
-                    packet_df = load_labeled_packets()
-                    packet_concurrency = (
-                        pd.to_numeric(packet_df["concurrency"], errors="coerce")
-                        if "concurrency" in packet_df
-                        else pd.Series(dtype=float)
+                else:
+                    prior_experiments = db.get_experiments()
+                    selected_ids = tuple(
+                        sorted(int(value) for value in selected_dataset_ids())
                     )
-                    for tier, mask in [
-                        ("Low (1–2 apps)", concurrency.between(1, 2)),
-                        ("High (3+ apps)", concurrency.ge(3)),
-                    ]:
-                        subset = df[mask].copy()
-                        try:
-                            train_df, test_df = split_by_session(subset, random_seed=42)
-                            result = evaluate_random_forest(train_df, test_df, random_seed=42)
-                            metrics = {**result.metrics, "concurrency_group": tier}
-                            flow_outcomes.append({
-                                "tier": tier,
-                                "name": f"RQ4 {tier}",
-                                "configuration": {
-                                    "concurrency_group": tier,
-                                    "random_seed": 42,
-                                },
-                                "result": result,
-                                "metrics": metrics,
-                                "analysis_unit": "flow",
-                            })
-                            if not packet_df.empty:
-                                packet_tier = (
-                                    packet_concurrency.between(1, 2)
-                                    if tier.startswith("Low")
-                                    else packet_concurrency.ge(3)
-                                )
-                                packet_subset = packet_df[packet_tier].copy()
-                                try:
-                                    packet_train, packet_test = split_by_session(
-                                        packet_subset, random_seed=42
-                                    )
-                                    packet_result = evaluate_packet_random_forest(
-                                        packet_train, packet_test, random_seed=42
-                                    )
-                                    packet_metrics = {
-                                        **packet_result.metrics,
-                                        "concurrency_group": tier,
-                                    }
-                                    packet_outcomes.append({
-                                        "tier": tier,
-                                        "name": f"RQ4 {tier} packet evaluation",
-                                        "configuration": {
-                                            "concurrency_group": tier,
-                                            "random_seed": 42,
-                                        },
-                                        "result": packet_result,
-                                        "metrics": packet_metrics,
-                                        "analysis_unit": "packet",
-                                    })
-                                except ValueError as exc:
-                                    st.warning(
-                                        f"Packet-level {tier} comparison unavailable: {exc}"
-                                    )
-                        except ValueError as exc:
-                            st.warning(f"{tier}: {exc}")
-                    save_tier_comparison(flow_outcomes, "RQ4")
-                    save_tier_comparison(packet_outcomes, "RQ4")
-                    if packet_df.empty:
-                        st.info(
-                            "No packet rows could be matched to labeled flows; "
-                            "RQ4 flow-level results are still available."
+                    saved_result = None
+                    for _, experiment in prior_experiments.iterrows():
+                        if str(experiment["rq"] or "").split(maxsplit=1)[0] != "RQ3":
+                            continue
+                        saved_configuration = experiment["configuration"]
+                        saved_ids = saved_configuration.get("dataset_ids")
+                        saved_metrics = experiment["metrics"]
+                        if (
+                            isinstance(saved_ids, list)
+                            and tuple(sorted(int(value) for value in saved_ids))
+                            == selected_ids
+                            and saved_metrics.get("analysis_unit") == "packet"
+                        ):
+                            saved_result = experiment
+                            break
+                    if saved_result is not None:
+                        st.success("Loaded the latest saved RQ3 packet analysis for this dataset selection.")
+                        render_saved_experiment_chart(
+                            saved_result["metrics"],
+                            "RQ3",
+                            str(saved_result["name"]),
                         )
-                    if flow_outcomes:
-                        scores = [
-                            {
-                                "Concurrency": outcome["tier"],
-                                "Macro F1": outcome["metrics"]["macro_f1"],
-                            }
-                            for outcome in flow_outcomes
-                        ]
-                        st.success("RQ4 results saved.")
-                        st.dataframe(pd.DataFrame(scores), use_container_width=True, hide_index=True)
-                        st.plotly_chart(px.bar(pd.DataFrame(scores), x="Concurrency", y="Macro F1", title="RQ4 macro F1"), use_container_width=True)
-        else:
-            # RQ5 uses measured metadata bands (<10, 10-50 inclusive, >50 Mbps);
-            # each nonempty band is split and evaluated independently.
-            if "bandwidth_mbps" not in df or not df["bandwidth_mbps"].notna().any():
-                st.warning("RQ5 requires numeric bandwidth metadata in Mbps, from CSV or the capture filename.")
-            else:
-                bandwidth = pd.to_numeric(df["bandwidth_mbps"], errors="coerce")
-                if st.button("Run bandwidth sensitivity evaluation", type="primary"):
-                    flow_outcomes = []
-                    packet_outcomes = []
-                    packet_df = load_labeled_packets()
-                    packet_bandwidth = (
-                        pd.to_numeric(packet_df["bandwidth_mbps"], errors="coerce")
-                        if "bandwidth_mbps" in packet_df
-                        else pd.Series(dtype=float)
-                    )
-                    for tier, mask in [
-                        ("Low (<10 Mbps)", bandwidth.lt(10)),
-                        ("Medium (10–50 Mbps)", bandwidth.ge(10) & bandwidth.le(50)),
-                        ("High (>50 Mbps)", bandwidth.gt(50)),
-                    ]:
-                        subset = df[mask].copy()
-                        try:
-                            train_df, test_df = split_by_session(subset, random_seed=42)
-                            result = evaluate_random_forest(train_df, test_df, random_seed=42)
-                            metrics = {**result.metrics, "bandwidth_group": tier}
-                            flow_outcomes.append({
-                                "tier": tier,
-                                "name": f"RQ5 {tier}",
-                                "configuration": {
-                                    "bandwidth_group": tier,
-                                    "random_seed": 42,
-                                },
-                                "result": result,
-                                "metrics": metrics,
-                                "analysis_unit": "flow",
-                            })
-                            if not packet_df.empty:
-                                packet_tier = (
-                                    packet_bandwidth.lt(10)
-                                    if tier.startswith("Low")
-                                    else packet_bandwidth.le(50)
-                                    if tier.startswith("Medium")
-                                    else packet_bandwidth.gt(50)
-                                )
-                                packet_subset = packet_df[packet_tier].copy()
-                                try:
-                                    packet_train, packet_test = split_by_session(
-                                        packet_subset, random_seed=42
-                                    )
-                                    packet_result = evaluate_packet_random_forest(
-                                        packet_train, packet_test, random_seed=42
-                                    )
-                                    packet_metrics = {
-                                        **packet_result.metrics,
-                                        "bandwidth_group": tier,
-                                    }
-                                    packet_outcomes.append({
-                                        "tier": tier,
-                                        "name": f"RQ5 {tier} packet evaluation",
-                                        "configuration": {
-                                            "bandwidth_group": tier,
-                                            "random_seed": 42,
-                                        },
-                                        "result": packet_result,
-                                        "metrics": packet_metrics,
-                                        "analysis_unit": "packet",
-                                    })
-                                except ValueError as exc:
-                                    st.warning(
-                                        f"Packet-level {tier} comparison unavailable: {exc}"
-                                    )
-                        except ValueError as exc:
-                            st.warning(f"{tier}: {exc}")
-                    save_tier_comparison(flow_outcomes, "RQ5")
-                    save_tier_comparison(packet_outcomes, "RQ5")
-                    if packet_df.empty:
-                        st.info(
-                            "No packet rows could be matched to labeled flows; "
-                            "RQ5 flow-level results are still available."
+                        render_experiment_formulas(
+                            saved_result["metrics"], "open_world", "RQ3"
                         )
-                    if flow_outcomes:
-                        scores = [
-                            {
-                                "Bandwidth": outcome["tier"],
-                                "Macro F1": outcome["metrics"]["macro_f1"],
-                            }
-                            for outcome in flow_outcomes
-                        ]
-                        st.success("RQ5 results saved.")
-                        st.dataframe(pd.DataFrame(scores), use_container_width=True, hide_index=True)
-                        st.plotly_chart(px.bar(pd.DataFrame(scores), x="Bandwidth", y="Macro F1", title="RQ5 macro F1"), use_container_width=True)
-
 elif page == "Full Evaluation":
     st.caption("Reference values are manuscript-reported. Independently reproduced results come only from saved runs.")
     evaluation_flows = page_flows
@@ -2101,22 +2041,6 @@ elif page == "Full Evaluation":
                 ("FOAP", 0.842, 0.718, 0.146),
             ]
         ]),
-        "RQ4 - Traffic concurrency": pd.DataFrame([
-            {"Model": model, "Low concurrency": low, "High concurrency": high}
-            for model, low, high in [
-                ("Random Forest", 0.795, 0.618),
-                ("1D-CNN", 0.831, 0.654),
-                ("FOAP", 0.858, 0.706),
-            ]
-        ]),
-        "RQ5 - Bandwidth sensitivity": pd.DataFrame([
-            {"Model": model, "Low bandwidth": low, "Medium bandwidth": medium, "High bandwidth": high}
-            for model, low, medium, high in [
-                ("Random Forest", 0.684, 0.769, 0.792),
-                ("1D-CNN", 0.712, 0.810, 0.834),
-                ("FOAP", 0.749, 0.836, 0.855),
-            ]
-        ]),
     }
     selected_result = st.selectbox("Research question", list(reference_data))
     reported = reference_data[selected_result]
@@ -2141,6 +2065,14 @@ elif page == "Full Evaluation":
 
     st.subheader("Independently Reproduced Results")
     experiments_df = db.get_experiments()
+    if not experiments_df.empty:
+        saved_rq_codes = (
+            experiments_df["rq"].fillna("").astype(str).str.split().str[0]
+        )
+        experiments_df = experiments_df[
+            ~saved_rq_codes.str.match(r"^RQ\d+")
+            | saved_rq_codes.isin({"RQ1", "RQ2", "RQ3"})
+        ]
     if experiments_df.empty:
         st.info("Not Yet Evaluated.")
     else:
@@ -2170,13 +2102,122 @@ elif page == "Full Evaluation":
                 )
                 render_experiment_formulas(metrics, formula_type, rq)
 
-elif page == "Research Sources and Methodology":
-    st.subheader("Datasets and research sources")
-    source_links()
+elif page == "Methodology":
+    st.title("Packet-tracing methodology")
+    st.write(
+        "Each extracted packet retains a timestamp, packet length, payload length, "
+        "transport, direction, inter-arrival gap, source capture, and matched flow key. "
+        "The RQ pages then use different subsets of those observations to answer "
+        "different questions."
+    )
+    methodology_links = st.columns(3)
+    for column, target, label in zip(
+        methodology_links,
+        (
+            "RQ1 - Controlled Evaluation",
+            "RQ2 - Cross-Environment",
+            "RQ3 - Open-World",
+        ),
+        ("Open RQ1", "Open RQ2", "Open RQ3"),
+    ):
+        column.button(
+            label,
+            use_container_width=True,
+            on_click=navigate_to,
+            args=(target,),
+        )
+
+    st.subheader("Packet trace fields")
     st.markdown(
-        "**Method safeguards:** session-level train/test splitting; training-only scaling; "
-        "no IP addresses or ports in predictive features; explicit provenance; random seed logging; "
-        "and no cross-dataset merging without a documented protocol."
+        "- `timestamp`: capture timestamp in seconds; used to order packets and "
+        "calculate observed time gaps.\n"
+        "- `packet_length`: complete extracted IP packet length in bytes.\n"
+        "- `payload_length`: payload byte count; it is a second, distinct size measure.\n"
+        "- `iat`: gap from the preceding captured packet in the same source capture; "
+        "the first packet has no preceding gap and is stored as zero.\n"
+        "- `direction` and `protocol`: packet direction relative to the configured or "
+        "inferred phone endpoint, and the TCP/UDP/other transport category.\n"
+        "- Packet application labels and environment metadata are inherited from the "
+        "matching flow by dataset ID, capture filename, and flow key."
+    )
+
+    st.subheader("RQ1 — compare packet size and travel-time columns")
+    st.write(
+        "RQ1 uses packet length, inter-arrival time, and one reproducibly selected "
+        "available size-like column (currently `payload_length`). It shows a scatter "
+        "plot and a Spearman-correlation heatmap, then trains the packet baseline with "
+        "those same three columns and a session-disjoint split."
+    )
+    st.latex(
+        r"\Delta t_i=t_i-t_{i-1},\qquad "
+        r"\rho_s(X,Y)=\operatorname{Spearman}(X,Y)"
+    )
+    st.latex(
+        r"X_i=[L_i,\Delta t_i,S_i],\qquad "
+        "S_i=\\text{selected size-like packet column}"
+    )
+    st.caption(
+        "The selected third column is reproducible for a selected dataset set. "
+        "Correlation describes association only; it does not establish that packet "
+        "size causes a timing gap."
+    )
+
+    st.subheader("RQ2 — inspect packet gaps and total observed time")
+    st.write(
+        "RQ2 groups packet timestamps by source capture, charts positive inter-arrival "
+        "gaps, and compares each capture's total observed time window. The separate "
+        "cross-environment classifier is supplemental to this timing analysis."
+    )
+    st.latex(
+        r"\Delta t_i=t_i-t_{i-1},\qquad "
+        r"\overline{\Delta t}_c="
+        r"\frac{1}{n_c}\sum_{\substack{i\in c\\\Delta t_i>0}}\Delta t_i"
+    )
+    st.latex(
+        r"T_c=\max_{i\in c}(t_i)-\min_{i\in c}(t_i)"
+    )
+    st.caption(
+        "These timestamps provide inter-arrival gaps and capture duration. They do not "
+        "measure one-way network latency or round-trip time."
+    )
+
+    st.subheader("RQ3 — predict labels and report uncertainty risk")
+    st.write(
+        "RQ3 holds selected application classes out of training, predicts individual "
+        "packets from the remaining known classes, and rejects low-confidence outputs "
+        "as UNKNOWN. Charts show final prediction counts and confidence-derived risk."
+    )
+    st.latex(
+        r"c_i=\max_k p(y=k\mid x_i),\qquad r_i=1-c_i"
+    )
+    st.latex(
+        r"\hat y_i=\begin{cases}"
+        r"\mathrm{UNKNOWN},&c_i<\tau\\"
+        r"\arg\max_k p(y=k\mid x_i),&c_i\ge\tau"
+        r"\end{cases}"
+    )
+    st.latex(
+        r"\mathrm{Unknown\ detection\ rate}="
+        r"\frac{\#\{\text{held-out packets predicted UNKNOWN}\}}"
+        r"\#\{\text{held-out unknown packets}\}"
+    )
+    st.caption(
+        "The risk score is an uncertainty proxy, not a calibrated probability of "
+        "misclassification. Packet labels are inherited from flow labels."
+    )
+
+    st.subheader("Split and interpretation safeguards")
+    st.markdown(
+        "- Every packet from a capture session stays on the same side of a train/test "
+        "split.\n"
+        "- Predictive packet features exclude IP addresses, ports, capture timestamps, "
+        "and row identifiers.\n"
+        "- Flow-level and packet-level runs are stored separately and must not be "
+        "compared as identical analysis units.\n"
+        "- Each saved run records its dataset IDs, feature columns, split settings, "
+        "metrics, and predictions.\n"
+        "- Manuscript reference values remain separate from results reproduced from "
+        "the selected captures."
     )
     with st.expander("Dataset limitations"):
         st.markdown(
@@ -2189,9 +2230,9 @@ elif page == "Research Sources and Methodology":
             "- **Uneven samples:** class imbalance, unequal packet counts, and different "
             "capture durations can make aggregate scores favor well-represented sources. "
             "Always compare sample counts and confusion matrices with the headline metric.\n"
-            "- **Missing metadata:** environment, concurrency, and bandwidth may be "
-            "missing or inferred from capture names. RQ2, RQ4, and RQ5 comparisons are "
-            "not valid when the required metadata is absent, inconsistent, or not measured.\n"
+            "- **Missing metadata:** environment may be missing or inferred from capture "
+            "names. RQ2's cross-environment comparison is not valid when this metadata "
+            "is absent or inconsistent.\n"
             "- **Packet scope:** the extractor retains supported IPv4 TCP/UDP/other IP "
             "packets, not every possible link-layer frame. Packet models use packet "
             "metadata only; encrypted application payloads are not decoded. Repeated "
@@ -2201,6 +2242,297 @@ elif page == "Research Sources and Methodology":
             "missing values, dataset composition, and the selected feature set; they do "
             "not establish causation or performance on unseen datasets."
         )
+    with st.expander("Research datasets and sources"):
+        source_links()
+
+elif page == "Conclusion":
+    st.title("Dataset conclusion and RQ1–RQ3 comparison")
+    selected_ids = selected_dataset_ids()
+    if not selected_ids:
+        st.info("Select one or more processed datasets in the sidebar to build this conclusion.")
+    else:
+        selected_dataset_rows = dataset_catalog[
+            dataset_catalog["id"].isin(selected_ids)
+        ]
+        dataset_names = selected_dataset_rows["name"].fillna("Unnamed dataset").astype(str)
+        st.write(
+            f"The current selection contains **{len(selected_ids)} dataset(s)**: "
+            f"{', '.join(dataset_names.tolist())}. All packet and flow summaries below "
+            "are recalculated from those selected dataset IDs."
+        )
+        st.subheader("Dataset records")
+        for _, dataset_row in selected_dataset_rows.iterrows():
+            source_name = (
+                str(dataset_row["source"])
+                if pd.notna(dataset_row["source"]) and str(dataset_row["source"]).strip()
+                else "not recorded"
+            )
+            st.markdown(
+                f"- **{dataset_row['name']}** — source: {source_name}; "
+                f"{int(dataset_row['packet_count']):,} packet rows; "
+                f"{int(dataset_row['flow_count']):,} flow rows."
+            )
+        with st.expander("Dataset provenance"):
+            for _, dataset_row in selected_dataset_rows.iterrows():
+                st.markdown(f"**{dataset_row['name']}**")
+                st.code(str(dataset_row["provenance"] or "No provenance recorded."))
+
+        packet_count = len(page_packets)
+        flow_count = len(page_flows)
+        capture_count = (
+            int(page_packets["file_name"].nunique())
+            if not page_packets.empty and "file_name" in page_packets
+            else 0
+        )
+        packet_lengths = (
+            pd.to_numeric(page_packets["packet_length"], errors="coerce")
+            if "packet_length" in page_packets
+            else pd.Series(dtype=float)
+        )
+        packet_lengths = packet_lengths[
+            np.isfinite(packet_lengths)
+        ]
+        packet_bytes = int(packet_lengths.sum()) if not packet_lengths.empty else 0
+        timing_rows, capture_times = summarize_packet_timing(page_packets)
+        positive_iat = (
+            timing_rows.loc[
+                timing_rows["_interarrival"].gt(0), "_interarrival"
+            ]
+            if not timing_rows.empty
+            else pd.Series(dtype=float)
+        )
+        labeled_packets = load_labeled_packets()
+        labeled_packet_count = len(labeled_packets)
+        application_count = (
+            int(labeled_packets["application"].nunique())
+            if not labeled_packets.empty and "application" in labeled_packets
+            else 0
+        )
+
+        st.subheader("Packet trace overview")
+        overview_metrics = st.columns(5)
+        overview_metrics[0].metric("Packets traced", f"{packet_count:,}")
+        overview_metrics[1].metric("Captures", f"{capture_count:,}")
+        overview_metrics[2].metric("Flows reconstructed", f"{flow_count:,}")
+        overview_metrics[3].metric("Labeled packets", f"{labeled_packet_count:,}")
+        overview_metrics[4].metric("Application labels", f"{application_count:,}")
+        st.markdown(
+            f"The selected data contain **{packet_count:,} extracted packet records** "
+            f"across **{capture_count:,} source captures**, with **{flow_count:,} "
+            f"reconstructed bidirectional flows**. The extracted packet lengths sum to "
+            f"**{packet_bytes:,} bytes**. "
+            + (
+                f"The median positive inter-arrival gap is "
+                f"**{positive_iat.median():.6f} seconds**."
+                if not positive_iat.empty
+                else "No positive inter-arrival gaps are available."
+            )
+        )
+        if not capture_times.empty:
+            st.write(
+                f"Across the selected captures, the summed first-to-last observed "
+                f"capture span is **{capture_times['elapsed_seconds'].sum():.3f} seconds**. "
+                "This is the sum of capture windows, not wall-clock elapsed time between "
+                "separate recordings."
+            )
+
+        if not page_packets.empty:
+            packet_chart_columns = st.columns(2)
+            chart_packets = page_packets
+            if len(chart_packets) > 50000:
+                chart_packets = chart_packets.sample(n=50000, random_state=42)
+            with packet_chart_columns[0]:
+                st.plotly_chart(
+                    px.histogram(
+                        chart_packets,
+                        x="packet_length",
+                        nbins=40,
+                        title="Selected dataset — packet-length distribution",
+                        labels={"packet_length": "Packet length (bytes)"},
+                    ),
+                    use_container_width=True,
+                )
+            if "protocol" in page_packets:
+                protocol_counts = (
+                    page_packets["protocol"].fillna("OTHER").value_counts()
+                    .rename_axis("Protocol").reset_index(name="Packets")
+                )
+                with packet_chart_columns[1]:
+                    st.plotly_chart(
+                        px.bar(
+                            protocol_counts,
+                            x="Protocol",
+                            y="Packets",
+                            title="Selected dataset — traced packets by protocol",
+                        ),
+                        use_container_width=True,
+                    )
+            if not labeled_packets.empty and "application" in labeled_packets:
+                application_counts = (
+                    labeled_packets["application"].fillna("Unlabeled").astype(str)
+                    .value_counts().rename_axis("Application")
+                    .reset_index(name="Matched packets")
+                )
+                st.plotly_chart(
+                    px.bar(
+                        application_counts,
+                        x="Application",
+                        y="Matched packets",
+                        title="Matched packet rows by inherited application label",
+                    ),
+                    use_container_width=True,
+                )
+            if not capture_times.empty:
+                duration_chart = capture_times.sort_values(
+                    "elapsed_seconds", ascending=False
+                ).head(30)
+                st.plotly_chart(
+                    px.bar(
+                        duration_chart,
+                        x="_capture",
+                        y="elapsed_seconds",
+                        hover_data=["packets", "mean_interarrival_seconds"],
+                        title="Observed packet-trace duration by capture",
+                        labels={
+                            "_capture": "Capture",
+                            "elapsed_seconds": "Observed duration (seconds)",
+                        },
+                    ),
+                    use_container_width=True,
+                )
+        else:
+            st.info(
+                "The selected data contain no extracted packet rows. CSV-only datasets "
+                "can still contribute flow features, but not packet-trace charts."
+            )
+
+        st.subheader("RQ1–RQ3 results for the selected datasets")
+        selected_dataset_key = tuple(sorted(int(value) for value in selected_ids))
+        experiments = db.get_experiments()
+        current_runs = {}
+        if not experiments.empty:
+            for _, experiment in experiments.iterrows():
+                rq_code = str(experiment["rq"] or "").split(maxsplit=1)[0]
+                if rq_code not in {"RQ1", "RQ2", "RQ3"}:
+                    continue
+                configuration = experiment["configuration"]
+                configured_ids = configuration.get("dataset_ids")
+                if not isinstance(configured_ids, list):
+                    continue
+                if tuple(sorted(int(value) for value in configured_ids)) != selected_dataset_key:
+                    continue
+                existing = current_runs.get(rq_code)
+                unit = experiment["metrics"].get("analysis_unit", "flow")
+                existing_unit = (
+                    existing["metrics"].get("analysis_unit", "flow")
+                    if existing is not None
+                    else None
+                )
+                if existing is None or (
+                    unit == "packet" and existing_unit != "packet"
+                ):
+                    current_runs[rq_code] = experiment
+
+        comparison_rows = []
+        for rq_code, score_key, score_name in (
+            ("RQ1", "macro_f1", "Macro F1"),
+            ("RQ2", "macro_f1", "Cross-environment Macro F1"),
+            ("RQ3", "open_world_macro_f1", "Open-world Macro F1"),
+        ):
+            experiment = current_runs.get(rq_code)
+            if experiment is None:
+                comparison_rows.append({
+                    "Research question": rq_code,
+                    "Analysis unit": "Not run for this selection",
+                    "Score": None,
+                    "Score meaning": score_name,
+                    "Test samples": None,
+                })
+                continue
+            metrics = experiment["metrics"]
+            comparison_rows.append({
+                "Research question": rq_code,
+                "Analysis unit": metrics.get("analysis_unit", "flow"),
+                "Score": metrics.get(score_key),
+                "Score meaning": score_name,
+                "Test samples": metrics.get("test_samples"),
+            })
+        comparison_frame = pd.DataFrame(comparison_rows)
+        st.dataframe(comparison_frame, use_container_width=True, hide_index=True)
+        score_frame = comparison_frame.dropna(subset=["Score"])
+        if not score_frame.empty:
+            st.plotly_chart(
+                px.bar(
+                    score_frame,
+                    x="Research question",
+                    y="Score",
+                    color="Score meaning",
+                    hover_data=["Analysis unit", "Test samples"],
+                    range_y=[0, 1],
+                    title="Saved RQ scores — selected dataset(s)",
+                ),
+                use_container_width=True,
+            )
+        st.caption(
+            "Scores are matched to the exact selected dataset IDs. RQ1/RQ2 closed-world "
+            "Macro F1 and RQ3 open-world Macro F1 answer different questions and use "
+            "different test populations; the bars are a summary, not a leaderboard."
+        )
+
+        st.subheader("Interpretation")
+        for rq_code, description in (
+            ("RQ1", "packet-size and inter-arrival relationship"),
+            ("RQ2", "packet travel-time gaps and total capture duration"),
+            ("RQ3", "open-world packet predictions and uncertainty risk"),
+        ):
+            experiment = current_runs.get(rq_code)
+            if experiment is None:
+                st.markdown(
+                    f"- **{rq_code}:** no saved run is tied to exactly the selected "
+                    f"dataset IDs, so {description} remains unmeasured for this selection."
+                )
+                continue
+            metrics = experiment["metrics"]
+            configuration = experiment["configuration"]
+            if rq_code == "RQ1":
+                columns = configuration.get(
+                    "comparison_columns", metrics.get("feature_columns", [])
+                )
+                detail = (
+                    f"selected columns {', '.join(columns)}; "
+                    f"Macro F1 {metrics.get('macro_f1', 0):.3f}."
+                )
+            elif rq_code == "RQ2":
+                detail = (
+                    f"held-out environment {configuration.get('test_environment', 'not recorded')}; "
+                    f"Macro F1 {metrics.get('macro_f1', 0):.3f} across "
+                    f"{metrics.get('test_samples', 0):,} test samples."
+                )
+            else:
+                detail = (
+                    f"open-world Macro F1 {metrics.get('open_world_macro_f1', 0):.3f}; "
+                    f"unknown detection {metrics.get('unknown_detection_rate', 0):.3f}; "
+                    f"mean packet risk "
+                    f"{metrics.get('mean_prediction_risk', float('nan')):.3f}."
+                )
+            st.markdown(f"- **{rq_code} — {description}:** {detail}")
+
+        if len(current_runs) < 3:
+            st.info(
+                "This overview describes the selected trace, but a complete three-RQ "
+                "comparison needs saved RQ1, RQ2, and RQ3 runs for this exact dataset "
+                "selection. Run the missing experiments before drawing a combined conclusion."
+            )
+        else:
+            st.write(
+                "Taken together, the selected trace's packet-length and timing patterns "
+                "describe the observations available to RQ1; RQ2 tests how those timing "
+                "patterns vary across capture windows and held-out environments; RQ3 "
+                "measures whether the packet model rejects held-out application classes "
+                "and how uncertain its predictions are. Interpret any difference in "
+                "scores alongside each RQ's split, selected features, test count, and "
+                "label coverage—not as evidence that one question or model is universally superior."
+            )
 
 footer_flows = page_flows
 footer_packets = page_packets

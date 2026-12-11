@@ -1,7 +1,12 @@
 import pandas as pd
 import pytest
 
-from src.analysis import normalize_network_columns, profile_traffic_flows
+from src.analysis import (
+    choose_packet_size_comparison_column,
+    normalize_network_columns,
+    profile_traffic_flows,
+    summarize_packet_timing,
+)
 from src.models import prepare_train_test
 
 
@@ -19,6 +24,45 @@ def test_normalizes_common_network_feature_aliases():
     assert normalized["total_bytes"].tolist() == [200, 500]
     assert normalized["flow_duration"].tolist() == [1.0, 2.0]
     assert normalized["iat_mean"].tolist() == [0.2, 0.1]
+
+
+def test_packet_size_comparison_chooses_reproducible_available_column():
+    packets = pd.DataFrame({
+        "packet_length": [100, 200],
+        "payload_length": [50, 150],
+        "frame_length": [110, 210],
+    })
+
+    selected = choose_packet_size_comparison_column(packets, random_seed=17)
+
+    assert selected in {"payload_length", "frame_length"}
+    assert selected == choose_packet_size_comparison_column(
+        packets, random_seed=17
+    )
+    assert choose_packet_size_comparison_column(
+        packets[["packet_length"]], random_seed=17
+    ) is None
+
+
+def test_packet_timing_summary_reports_interarrival_and_capture_elapsed_time():
+    packets = pd.DataFrame({
+        "dataset_id": [1, 1, 1, 1],
+        "file_name": ["capture-a.pcap"] * 3 + ["capture-b.pcap"],
+        "timestamp": [100.0, 100.5, 102.0, 300.0],
+        "iat": [0.0, 0.5, 1.5, 0.0],
+    })
+
+    timing, summary = summarize_packet_timing(packets)
+
+    capture_a = summary.loc[
+        summary["_capture"].str.endswith("capture-a.pcap")
+    ].iloc[0]
+    assert timing.loc[timing["_capture"].str.endswith("capture-a.pcap"),
+                      "_elapsed_seconds"].tolist() == [0.0, 0.5, 2.0]
+    assert capture_a["packets"] == 3
+    assert capture_a["elapsed_seconds"] == 2.0
+    assert capture_a["mean_interarrival_seconds"] == 1.0
+    assert capture_a["median_interarrival_seconds"] == 1.0
 
 
 def test_profiles_unlabeled_flows_from_relative_feature_ranks():

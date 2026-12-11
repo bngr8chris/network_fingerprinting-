@@ -531,6 +531,30 @@ def run_open_world_packets(
     truth[np.isin(truth, held_out_classes)] = "<UNKNOWN>"
     labels = sorted(set(truth) | set(predictions))
     unseen_mask = ~known_mask
+    risk_scores = np.clip(1.0 - best_scores, 0.0, 1.0)
+    risk_edges = np.linspace(0.0, 1.0, 11)
+    risk_counts, _ = np.histogram(risk_scores, bins=risk_edges)
+    risk_histogram = [
+        {
+            "risk_interval": f"{left:.1f}–{right:.1f}",
+            "packets": int(count),
+        }
+        for left, right, count in zip(
+            risk_edges[:-1], risk_edges[1:], risk_counts
+        )
+    ]
+    risk_by_prediction = []
+    for predicted_label in sorted(set(predictions.astype(str))):
+        prediction_mask = predictions.astype(str) == predicted_label
+        risk_by_prediction.append({
+            "predicted_label": predicted_label,
+            "packets": int(prediction_mask.sum()),
+            "mean_confidence": float(best_scores[prediction_mask].mean()),
+            "mean_risk": float(risk_scores[prediction_mask].mean()),
+            "high_risk_packet_share": float(
+                np.mean(risk_scores[prediction_mask] > 1.0 - threshold)
+            ),
+        })
     metrics = {
         "closed_world_macro_f1": float(closed_world_f1),
         "open_world_macro_f1": float(f1_score(
@@ -548,6 +572,13 @@ def run_open_world_packets(
         "known_test_samples": int(known_mask.sum()),
         "unseen_test_samples": int(unseen_mask.sum()),
         "test_samples": int(len(y_test)),
+        "mean_prediction_risk": float(risk_scores.mean()),
+        "high_risk_packet_share": float(
+            np.mean(risk_scores > 1.0 - threshold)
+        ),
+        "risk_rejection_cutoff": float(1.0 - threshold),
+        "packet_risk_histogram": risk_histogram,
+        "packet_risk_by_prediction": risk_by_prediction,
         "confusion_matrix": confusion_matrix(
             truth, predictions, labels=labels
         ).tolist(),
