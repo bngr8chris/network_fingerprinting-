@@ -101,6 +101,25 @@ class ResearchDatabase:
             )
             return int(cur.lastrowid)
 
+    def get_datasets(self) -> pd.DataFrame:
+        query = """
+            SELECT d.id, d.name, d.source, d.provenance, d.ingested_at,
+                   COALESCE(p.packet_count, 0) AS packet_count,
+                   COALESCE(f.flow_count, 0) AS flow_count
+            FROM datasets d
+            LEFT JOIN (
+                SELECT dataset_id, COUNT(*) AS packet_count
+                FROM packets GROUP BY dataset_id
+            ) p ON p.dataset_id = d.id
+            LEFT JOIN (
+                SELECT dataset_id, COUNT(*) AS flow_count
+                FROM flows GROUP BY dataset_id
+            ) f ON f.dataset_id = d.id
+            ORDER BY d.id DESC
+        """
+        with self._connect() as conn:
+            return pd.read_sql_query(query, conn)
+
     def insert_packets(self, dataset_id: int, records: Iterable[Mapping]) -> int:
         records = list(records)
         if not records:
@@ -173,12 +192,26 @@ class ResearchDatabase:
             )
             return int(cur.lastrowid)
 
-    def get_flows(self, dataset_id: int | None = None) -> pd.DataFrame:
+    @staticmethod
+    def _dataset_filter(
+        dataset_id: int | Sequence[int] | None,
+    ) -> tuple[str, tuple[int, ...]]:
+        if dataset_id is None:
+            return "", ()
+        if isinstance(dataset_id, int):
+            return " WHERE dataset_id = ?", (dataset_id,)
+        dataset_ids = tuple(int(value) for value in dataset_id)
+        if not dataset_ids:
+            return " WHERE 1 = 0", ()
+        placeholders = ", ".join("?" for _ in dataset_ids)
+        return f" WHERE dataset_id IN ({placeholders})", dataset_ids
+
+    def get_flows(
+        self, dataset_id: int | Sequence[int] | None = None
+    ) -> pd.DataFrame:
         query = "SELECT * FROM flows"
-        params: tuple = ()
-        if dataset_id is not None:
-            query += " WHERE dataset_id = ?"
-            params = (dataset_id,)
+        dataset_clause, params = self._dataset_filter(dataset_id)
+        query += dataset_clause
         with self._connect() as conn:
             df = pd.read_sql_query(query, conn, params=params)
         if df.empty:
@@ -194,12 +227,12 @@ class ResearchDatabase:
         )
         return df
 
-    def get_packets(self, dataset_id: int | None = None) -> pd.DataFrame:
+    def get_packets(
+        self, dataset_id: int | Sequence[int] | None = None
+    ) -> pd.DataFrame:
         query = "SELECT * FROM packets"
-        params: tuple = ()
-        if dataset_id is not None:
-            query += " WHERE dataset_id = ?"
-            params = (dataset_id,)
+        dataset_clause, params = self._dataset_filter(dataset_id)
+        query += dataset_clause
         query += " ORDER BY file_name, packet_index"
         with self._connect() as conn:
             return pd.read_sql_query(query, conn, params=params)
@@ -215,6 +248,11 @@ class ResearchDatabase:
         df["metrics"] = df["metrics_json"].map(json.loads)
         df["predictions"] = df["predictions_json"].map(json.loads)
         return df
+
+    def count_experiments(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM experiments").fetchone()
+        return int(row[0])
 
     def get_extraction_log(self) -> pd.DataFrame:
         with self._connect() as conn:

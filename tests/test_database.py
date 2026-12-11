@@ -3,6 +3,7 @@ from src.database import ResearchDatabase
 
 def test_database_round_trip(tmp_path):
     db = ResearchDatabase(tmp_path / "test.db")
+    assert db.count_experiments() == 0
     dataset_id = db.register_dataset("Test", "Local", "{}")
     count = db.insert_flows(dataset_id, [{
         "file_name": "test.pcap",
@@ -39,3 +40,7 @@ def test_database_round_trip(tmp_path):
     assert packets.iloc[0]["protocol"] == "TCP"
     assert packets.iloc[0]["packet_index"] == 0
     assert packets.iloc[0]["file_name"] == "test.pcap"
+    db.save_experiment(
+        "Test evaluation", "RQ1", "Random Forest", {}, {"accuracy": 1.0}, []
+    )
+    assert db.count_experiments() == 1

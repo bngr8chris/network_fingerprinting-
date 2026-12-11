@@ -42,6 +42,39 @@ class TrainingResult:
     classes: list
 
 
+def _permutation_feature_importance(
+    model: RandomForestClassifier,
+    test_features: np.ndarray,
+    feature_columns: list[str],
+    score_features,
+    random_seed: int,
+    repeats: int = 3,
+) -> list[dict]:
+    """Measure each feature's held-out score change while keeping all features in the model."""
+    baseline_score = float(score_features(test_features))
+    random = np.random.default_rng(random_seed)
+    rows = []
+    for column_index, column in enumerate(feature_columns):
+        scores = []
+        for _ in range(repeats):
+            shuffled = test_features.copy()
+            shuffled[:, column_index] = random.permutation(
+                shuffled[:, column_index]
+            )
+            scores.append(float(score_features(shuffled)))
+        rows.append({
+            "feature": column,
+            "permutation_score_drop": baseline_score - float(np.mean(scores)),
+            "permutation_score_std": float(np.std(scores)),
+            "impurity_importance": float(model.feature_importances_[column_index]),
+        })
+    return sorted(
+        rows,
+        key=lambda row: row["permutation_score_drop"],
+        reverse=True,
+    )
+
+
 def prepare_supervised_frame(df: pd.DataFrame, label_column: str = "application",
                              session_column: str = "session_id",
                              test_size: float = 0.25, random_seed: int = 42):
@@ -162,7 +195,7 @@ def prepare_train_test(train_df: pd.DataFrame, test_df: pd.DataFrame,
 def evaluate_random_forest(train_df: pd.DataFrame, test_df: pd.DataFrame,
                            n_estimators: int = 300, random_seed: int = 42,
                            label_column: str = "application") -> TrainingResult:
-    X_train, X_test, y_train, y_test, _ = prepare_train_test(
+    X_train, X_test, y_train, y_test, feature_columns = prepare_train_test(
         train_df, test_df, label_column
     )
     scaler = StandardScaler()
@@ -180,10 +213,16 @@ def evaluate_random_forest(train_df: pd.DataFrame, test_df: pd.DataFrame,
         _, peak_memory = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
+    training_predictions = model.predict(X_train)
     start = time.perf_counter()
     predictions = model.predict(X_test)
     inference_ms = (time.perf_counter() - start) * 1000 / max(len(X_test), 1)
     labels = sorted(set(y_test) | set(predictions))
+    def score_features(features):
+        return f1_score(
+            y_test, model.predict(features), average="macro", zero_division=0
+        )
+
     metrics = {
         "accuracy": float(accuracy_score(y_test, predictions)),
         "macro_precision": float(precision_score(y_test, predictions, average="macro", zero_division=0)),
@@ -193,15 +232,357 @@ def evaluate_random_forest(train_df: pd.DataFrame, test_df: pd.DataFrame,
         "class_labels": labels,
         "training_samples": int(len(y_train)),
         "test_samples": int(len(y_test)),
+        "training_macro_f1": float(f1_score(
+            y_train, training_predictions, average="macro", zero_division=0
+        )),
         "training_seconds": train_time,
         "peak_training_memory_mb": peak_memory / (1024 * 1024),
         "inference_ms_per_flow": inference_ms,
+        "feature_columns": feature_columns,
+        "feature_importance": _permutation_feature_importance(
+            model, X_test, feature_columns, score_features, random_seed
+        ),
     }
     return TrainingResult(
         "Random Forest", model, scaler, metrics, predictions,
         model.predict_proba(X_test), train_time, 0.0, inference_ms,
         list(model.classes_),
     )
+
+
+def prepare_packet_train_test(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    label_column: str = "application",
+):
+    train_df = train_df[train_df[label_column].notna()].copy()
+    test_df = test_df[test_df[label_column].notna()].copy()
+    if train_df.empty or test_df.empty:
+        raise ValueError("Packet-level training and test rows must both have labels.")
+    if train_df[label_column].astype(str).nunique() < 2:
+        raise ValueError("Packet-level training data must contain at least two classes.")
+
+    def session_groups(frame):
+        if "session_id" in frame:
+            groups = frame["session_id"].fillna("").astype(str)
+        elif "file_name" in frame:
+            groups = pd.Series("", index=frame.index, dtype="object")
+        else:
+            raise ValueError(
+                "Packet-level evaluation requires capture session or source-file identifiers."
+            )
+        if "file_name" in frame:
+            groups = groups.where(
+                groups.str.strip().ne(""),
+                frame["file_name"].fillna("").astype(str),
+            )
+        if groups.str.strip().eq("").any():
+            raise ValueError(
+                "Every packet must have a capture session or source-file identifier "
+                "to prevent train/test leakage."
+            )
+        return set(groups)
+
+    overlapping_sessions = session_groups(train_df) & session_groups(test_df)
+    if overlapping_sessions:
+        raise ValueError(
+            "Packet-level train and test data share capture sessions; split by session "
+            "before evaluating packets."
+        )
+
+    numeric_columns = ("packet_length", "payload_length", "iat", "direction")
+    feature_columns = []
+    train_features = pd.DataFrame(index=train_df.index)
+    test_features = pd.DataFrame(index=test_df.index)
+    for column in numeric_columns:
+        if column not in train_df or column not in test_df:
+            continue
+        train_values = pd.to_numeric(train_df[column], errors="coerce")
+        test_values = pd.to_numeric(test_df[column], errors="coerce")
+        train_values = train_values.where(np.isfinite(train_values))
+        test_values = test_values.where(np.isfinite(test_values))
+        if train_values.notna().any() and test_values.notna().any():
+            train_features[column] = train_values
+            test_features[column] = test_values
+            feature_columns.append(column)
+
+    protocol_values = ("TCP", "UDP", "OTHER")
+    if "protocol" in train_df and "protocol" in test_df:
+        train_protocols = train_df["protocol"].fillna("OTHER").astype(str).str.upper()
+        test_protocols = test_df["protocol"].fillna("OTHER").astype(str).str.upper()
+        for protocol in protocol_values:
+            column = f"protocol_{protocol.lower()}"
+            train_features[column] = (train_protocols == protocol).astype(float)
+            test_features[column] = (test_protocols == protocol).astype(float)
+            feature_columns.append(column)
+
+    if len(feature_columns) < MINIMUM_NETWORK_FEATURES:
+        raise ValueError(
+            f"Packet analysis needs at least {MINIMUM_NETWORK_FEATURES} available "
+            "numeric packet-size, payload, timing, direction, or protocol features."
+        )
+
+    medians = train_features.median().fillna(0)
+    train_features = train_features.replace([np.inf, -np.inf], np.nan).fillna(medians)
+    test_features = test_features.replace([np.inf, -np.inf], np.nan).fillna(medians)
+    return (
+        train_features,
+        test_features,
+        train_df[label_column].astype(str),
+        test_df[label_column].astype(str),
+        feature_columns,
+    )
+
+
+def _summarize_packet_activity(
+    packet_df: pd.DataFrame,
+    label_column: str = "application",
+) -> list[dict]:
+    activity = packet_df.copy()
+    for column, source in (
+        ("_packet_length", "packet_length"),
+        ("_payload_length", "payload_length"),
+        ("_iat", "iat"),
+        ("_direction", "direction"),
+    ):
+        activity[column] = (
+            pd.to_numeric(activity[source], errors="coerce")
+            if source in activity
+            else pd.Series(np.nan, index=activity.index)
+        )
+    activity["_protocol"] = (
+        activity["protocol"].fillna("OTHER").astype(str).str.upper()
+        if "protocol" in activity
+        else pd.Series("OTHER", index=activity.index)
+    )
+    summaries = []
+    for label, rows in activity.groupby(label_column, dropna=False):
+        packet_count = len(rows)
+        summaries.append({
+            "application": str(label),
+            "packets": int(packet_count),
+            "mean_packet_length_bytes": (
+                float(rows["_packet_length"].mean())
+                if rows["_packet_length"].notna().any()
+                else None
+            ),
+            "mean_payload_length_bytes": (
+                float(rows["_payload_length"].mean())
+                if rows["_payload_length"].notna().any()
+                else None
+            ),
+            "mean_interarrival_seconds": (
+                float(rows["_iat"].mean())
+                if rows["_iat"].notna().any()
+                else None
+            ),
+            "outbound_packet_share": float(
+                rows["_direction"].eq(1).sum() / packet_count
+            ),
+            "inbound_packet_share": float(
+                rows["_direction"].eq(-1).sum() / packet_count
+            ),
+            "tcp_packet_share": float(rows["_protocol"].eq("TCP").sum() / packet_count),
+            "udp_packet_share": float(rows["_protocol"].eq("UDP").sum() / packet_count),
+            "other_packet_share": float(rows["_protocol"].eq("OTHER").sum() / packet_count),
+        })
+    return summaries
+
+
+def evaluate_packet_random_forest(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    n_estimators: int = 300,
+    random_seed: int = 42,
+    label_column: str = "application",
+) -> TrainingResult:
+    X_train, X_test, y_train, y_test, feature_columns = prepare_packet_train_test(
+        train_df, test_df, label_column
+    )
+    scaler = StandardScaler()
+    train_x = scaler.fit_transform(X_train)
+    test_x = scaler.transform(X_test)
+    model = RandomForestClassifier(
+        n_estimators=n_estimators,
+        random_state=random_seed,
+        class_weight="balanced",
+        n_jobs=-1,
+    )
+    start = time.perf_counter()
+    model.fit(train_x, y_train)
+    training_predictions = model.predict(train_x)
+    train_time = time.perf_counter() - start
+    start = time.perf_counter()
+    predictions = model.predict(test_x)
+    inference_ms = (time.perf_counter() - start) * 1000 / max(len(test_x), 1)
+    labels = sorted(set(y_test) | set(predictions))
+
+    def score_features(features):
+        return f1_score(
+            y_test, model.predict(features), average="macro", zero_division=0
+        )
+
+    metrics = {
+        "accuracy": float(accuracy_score(y_test, predictions)),
+        "macro_precision": float(precision_score(
+            y_test, predictions, average="macro", zero_division=0
+        )),
+        "macro_recall": float(recall_score(
+            y_test, predictions, average="macro", zero_division=0
+        )),
+        "macro_f1": float(f1_score(
+            y_test, predictions, average="macro", zero_division=0
+        )),
+        "confusion_matrix": confusion_matrix(
+            y_test, predictions, labels=labels
+        ).tolist(),
+        "class_labels": labels,
+        "training_samples": int(len(y_train)),
+        "test_samples": int(len(y_test)),
+        "training_macro_f1": float(f1_score(
+            y_train, training_predictions, average="macro", zero_division=0
+        )),
+        "training_seconds": train_time,
+        "inference_ms_per_packet": inference_ms,
+        "analysis_unit": "packet",
+        "feature_columns": feature_columns,
+        "packet_activity": _summarize_packet_activity(test_df, label_column),
+        "feature_importance": _permutation_feature_importance(
+            model, test_x, feature_columns, score_features, random_seed
+        ),
+    }
+    return TrainingResult(
+        "Random Forest (packet-level)",
+        model,
+        scaler,
+        metrics,
+        predictions,
+        model.predict_proba(test_x),
+        train_time,
+        0.0,
+        inference_ms,
+        list(model.classes_),
+    )
+
+
+def run_open_world_packets(
+    packet_df: pd.DataFrame,
+    held_out_classes: list[str],
+    threshold: float = 0.6,
+    random_seed: int = 42,
+    n_estimators: int = 300,
+) -> tuple[TrainingResult, dict]:
+    data = packet_df[packet_df["application"].notna()].copy()
+    data["application"] = data["application"].astype(str)
+    held_out_classes = [str(value) for value in held_out_classes]
+    if not held_out_classes:
+        raise ValueError("Select at least one held-out application class.")
+    known = data[~data["application"].isin(held_out_classes)]
+    unknown = data[data["application"].isin(held_out_classes)]
+    if known.empty or unknown.empty:
+        raise ValueError(
+            "Selected held-out classes must exist in the labeled packet rows."
+        )
+    train_df, known_test = split_by_session(
+        known, random_seed=random_seed, label_column="application",
+        require_all_classes=True,
+    )
+    if "session_id" in train_df and "session_id" in known_test:
+        held_out_sessions = set(
+            known_test["session_id"].dropna().astype(str)
+        )
+        unknown_sessions = set(
+            unknown["session_id"].dropna().astype(str)
+        )
+        train_df = train_df[
+            ~train_df["session_id"].astype(str).isin(
+                held_out_sessions | unknown_sessions
+            )
+        ]
+    if train_df.empty or train_df["application"].nunique() < 2:
+        raise ValueError("Held-out sessions leave too few known packet training rows.")
+    test_df = pd.concat([known_test, unknown], ignore_index=True)
+    X_train, X_test, y_train, y_test, feature_columns = prepare_packet_train_test(
+        train_df, test_df
+    )
+    scaler = StandardScaler()
+    train_x = scaler.fit_transform(X_train)
+    test_x = scaler.transform(X_test)
+    model = RandomForestClassifier(
+        n_estimators=n_estimators,
+        random_state=random_seed,
+        class_weight="balanced",
+        n_jobs=-1,
+    )
+    model.fit(train_x, y_train)
+    probabilities = model.predict_proba(test_x)
+    best_indices = probabilities.argmax(axis=1)
+    best_scores = probabilities.max(axis=1)
+    predictions = np.array(model.classes_)[best_indices].astype(object)
+    known_mask = ~np.isin(y_test.to_numpy(), held_out_classes)
+    closed_world_f1 = f1_score(
+        y_test.to_numpy()[known_mask],
+        predictions[known_mask],
+        average="macro",
+        zero_division=0,
+    ) if known_mask.any() else 0.0
+    predictions[best_scores < threshold] = "<UNKNOWN>"
+    truth = y_test.to_numpy(dtype=object)
+    truth[np.isin(truth, held_out_classes)] = "<UNKNOWN>"
+    labels = sorted(set(truth) | set(predictions))
+    unseen_mask = ~known_mask
+    metrics = {
+        "closed_world_macro_f1": float(closed_world_f1),
+        "open_world_macro_f1": float(f1_score(
+            truth, predictions, average="macro", zero_division=0
+        )),
+        "unknown_detection_rate": float(np.mean(
+            predictions[unseen_mask] == "<UNKNOWN>"
+        )) if unseen_mask.any() else 0.0,
+        "false_positive_rate_unseen": float(np.mean(
+            predictions[known_mask] == "<UNKNOWN>"
+        )) if known_mask.any() else 0.0,
+        "threshold": float(threshold),
+        "held_out_classes": held_out_classes,
+        "training_samples": int(len(y_train)),
+        "known_test_samples": int(known_mask.sum()),
+        "unseen_test_samples": int(unseen_mask.sum()),
+        "test_samples": int(len(y_test)),
+        "confusion_matrix": confusion_matrix(
+            truth, predictions, labels=labels
+        ).tolist(),
+        "class_labels": labels,
+        "analysis_unit": "packet",
+        "feature_columns": feature_columns,
+        "packet_activity": _summarize_packet_activity(test_df),
+    }
+
+    def score_features(features):
+        feature_probabilities = model.predict_proba(features)
+        feature_indices = feature_probabilities.argmax(axis=1)
+        feature_scores = feature_probabilities.max(axis=1)
+        feature_predictions = np.array(model.classes_)[feature_indices].astype(object)
+        feature_predictions[feature_scores < threshold] = "<UNKNOWN>"
+        return f1_score(
+            truth, feature_predictions, average="macro", zero_division=0
+        )
+
+    metrics["feature_importance"] = _permutation_feature_importance(
+        model, test_x, feature_columns, score_features, random_seed
+    )
+    result = TrainingResult(
+        "Random Forest (packet-level open-set threshold)",
+        model,
+        scaler,
+        metrics,
+        predictions,
+        probabilities,
+        0.0,
+        0.0,
+        0.0,
+        list(model.classes_),
+    )
+    return result, metrics
 
 
 def run_open_world(df: pd.DataFrame, held_out_classes: list[str],
@@ -233,7 +614,7 @@ def run_open_world(df: pd.DataFrame, held_out_classes: list[str],
     ).isdisjoint(set(known_test["session_id"].dropna().astype(str))):
         raise ValueError("Training and known-test sessions overlap.")
     test_df = pd.concat([known_test, unknown], ignore_index=True)
-    X_train, X_test, y_train, y_test, _ = prepare_train_test(
+    X_train, X_test, y_train, y_test, feature_columns = prepare_train_test(
         train_df, test_df, "application"
     )
     scaler = StandardScaler()
@@ -273,6 +654,23 @@ def run_open_world(df: pd.DataFrame, held_out_classes: list[str],
         "confusion_matrix": confusion_matrix(truth, predicted, labels=labels).tolist(),
         "class_labels": labels,
     }
+    truth = y_test.to_numpy(dtype=object)
+    truth[np.isin(truth, held_out_classes)] = "<UNKNOWN>"
+
+    def score_features(features):
+        probabilities = model.predict_proba(features)
+        best_indices = probabilities.argmax(axis=1)
+        best_scores = probabilities.max(axis=1)
+        predicted_features = np.array(model.classes_)[best_indices].astype(object)
+        predicted_features[best_scores < threshold] = "<UNKNOWN>"
+        return f1_score(
+            truth, predicted_features, average="macro", zero_division=0
+        )
+
+    metrics["feature_columns"] = feature_columns
+    metrics["feature_importance"] = _permutation_feature_importance(
+        model, test_x, feature_columns, score_features, random_seed
+    )
     result = TrainingResult(
         "Random Forest (open-set threshold)", model, scaler, metrics,
         predicted, probabilities, 0.0, 0.0, 0.0, list(model.classes_),

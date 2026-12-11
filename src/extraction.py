@@ -4,9 +4,12 @@ import hashlib
 import ipaddress
 import json
 import re
+import shutil
+import stat
 import tarfile
 import zipfile
 from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Iterator
 
 from scapy.all import PcapReader, PcapNgReader, TCP, UDP, IP
@@ -15,10 +18,13 @@ from .features import bidirectional_flows, packet_record
 
 
 SUPPORTED_EXTENSIONS = {".pcap", ".pcapng", ".csv", ".zip", ".rar", ".7z", ".tar", ".tgz"}
+ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z", ".tar", ".tgz", ".tar.gz"}
+CAPTURE_EXTENSIONS = {".pcap", ".pcapng", ".csv"}
 
 
 def is_supported(path: str | Path) -> bool:
-    return Path(path).suffix.lower() in SUPPORTED_EXTENSIONS
+    path = Path(path)
+    return path.name.lower().endswith(".tar.gz") or path.suffix.lower() in SUPPORTED_EXTENSIONS
 
 
 def normalized_flow_key(src_ip: str, dst_ip: str, src_port: int,
@@ -70,6 +76,13 @@ def parse_capture_metadata(file_name: str) -> dict:
     app_match = re.search(r"(?:app[_-]?|application[_-]?)([^/\\_-]+)", text)
     if app_match:
         application = app_match.group(1)
+    if application is None:
+        path_parts = Path(file_name.replace("\\", "/")).parts
+        for index, part in enumerate(path_parts[:-1]):
+            normalized_part = re.sub(r"[^a-z0-9]", "", part.lower())
+            if normalized_part == "networktrafficdataset" and index + 1 < len(path_parts) - 1:
+                application = path_parts[index + 1].replace("_", " ").strip()
+                break
     return {
         "application": application,
         "environment": environment,
@@ -123,30 +136,113 @@ def extract_pcap(
     return records, flows
 
 
-def iter_archive_files(path: str | Path) -> Iterator[tuple[Path, str]]:
-    path = Path(path)
-    suffix = path.suffix.lower()
-    destination = path.parent / f".extracted_{path.stem}"
-    destination.mkdir(parents=True, exist_ok=True)
+def _archive_suffix(path: Path) -> str:
+    lowered_name = path.name.lower()
+    return ".tar.gz" if lowered_name.endswith(".tar.gz") else path.suffix.lower()
 
+
+def _safe_archive_target(destination: Path, member_name: str) -> Path:
+    normalized_name = member_name.replace("\\", "/")
+    member_path = PurePosixPath(normalized_name)
+    if (
+        member_path.is_absolute()
+        or PureWindowsPath(member_name).drive
+        or ".." in member_path.parts
+    ):
+        raise ValueError(f"Archive member escapes its extraction directory: {member_name}")
+    target = (destination / Path(*member_path.parts)).resolve()
+    if not target.is_relative_to(destination.resolve()):
+        raise ValueError(f"Archive member escapes its extraction directory: {member_name}")
+    return target
+
+
+def _extract_archive(path: Path, destination: Path, suffix: str) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
     if suffix == ".zip":
         with zipfile.ZipFile(path) as archive:
-            archive.extractall(destination)
-    elif suffix in {".tar", ".tgz"}:
-        with tarfile.open(path) as archive:
-            archive.extractall(destination)
-    elif suffix == ".7z":
-        import py7zr
-        with py7zr.SevenZipFile(path, mode="r") as archive:
-            archive.extractall(destination)
-    elif suffix == ".rar":
-        import rarfile
-        with rarfile.RarFile(path) as archive:
-            archive.extractall(destination)
-    else:
-        yield path, str(path)
+            for member in archive.infolist():
+                target = _safe_archive_target(destination, member.filename)
+                mode = member.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"Symbolic links are not supported in archives: {member.filename}")
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
         return
 
-    for candidate in sorted(destination.rglob("*")):
-        if candidate.is_file() and candidate.suffix.lower() in {".pcap", ".pcapng"}:
-            yield candidate, str(candidate.relative_to(destination))
+    if suffix in {".tar", ".tgz", ".tar.gz"}:
+        with tarfile.open(path, mode="r:*") as archive:
+            for member in archive:
+                target = _safe_archive_target(destination, member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    source = archive.extractfile(member)
+                    if source is None:
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with source, target.open("wb") as output:
+                        shutil.copyfileobj(source, output)
+        return
+
+    if suffix == ".rar":
+        import rarfile
+
+        with rarfile.RarFile(path) as archive:
+            for member in archive.infolist():
+                target = _safe_archive_target(destination, member.filename)
+                if member.is_symlink():
+                    raise ValueError(f"Symbolic links are not supported in archives: {member.filename}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+        return
+
+    if suffix == ".7z":
+        import py7zr
+
+        with py7zr.SevenZipFile(path, mode="r") as archive:
+            for member_name in archive.getnames():
+                _safe_archive_target(destination, member_name)
+            archive.extractall(destination)
+        return
+
+    raise ValueError(f"Unsupported archive format: {path.name}")
+
+
+def iter_archive_files(
+    path: str | Path, source_name: str | None = None
+) -> Iterator[tuple[Path, str]]:
+    """Yield supported packet/flow files from archives, including nested archives."""
+    path = Path(path)
+
+    def walk(
+        candidate: Path,
+        source_name: str,
+        depth: int,
+    ) -> Iterator[tuple[Path, str]]:
+        suffix = _archive_suffix(candidate)
+        if suffix in CAPTURE_EXTENSIONS:
+            yield candidate, source_name
+            return
+        if suffix not in ARCHIVE_EXTENSIONS:
+            return
+        if depth >= 8:
+            raise ValueError(f"Archive nesting exceeds the supported depth: {source_name}")
+
+        destination = candidate.parent / f".extracted_{candidate.stem}"
+        _extract_archive(candidate, destination, suffix)
+        for extracted in sorted(destination.rglob("*")):
+            if not extracted.is_file():
+                continue
+            relative_name = extracted.relative_to(destination).as_posix()
+            nested_source_name = f"{source_name}/{relative_name}"
+            yield from walk(extracted, nested_source_name, depth + 1)
+
+    yield from walk(path, source_name or path.name, 0)

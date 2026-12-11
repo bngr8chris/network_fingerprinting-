@@ -1,8 +1,10 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.models import (
-    evaluate_random_forest, foap_similarity_classify, run_open_world,
+    FEATURE_COLUMNS, evaluate_packet_random_forest, evaluate_random_forest,
+    foap_similarity_classify, run_open_world, run_open_world_packets,
     split_by_session, train_random_forest,
 )
 
@@ -48,6 +50,22 @@ def labeled_flows():
     return pd.DataFrame(rows)
 
 
+def labeled_packets():
+    rows = []
+    for flow in labeled_flows().to_dict("records"):
+        application_index = ord(flow["application"][-1]) - ord("a")
+        for packet_index in range(3):
+            rows.append({
+                **flow,
+                "packet_length": 70 + application_index * 30 + packet_index,
+                "payload_length": 40 + application_index * 20 + packet_index,
+                "iat": 0.01 * (application_index + packet_index + 1),
+                "direction": 1 if packet_index % 2 else -1,
+                "protocol": ("TCP", "UDP", "OTHER")[application_index % 3],
+            })
+    return pd.DataFrame(rows)
+
+
 def test_grouped_split_and_rf_evaluate():
     frame = labeled_flows()
     train, test = split_by_session(frame, random_seed=3)
@@ -74,6 +92,12 @@ def test_grouped_split_and_rf_evaluate():
     assert np.isclose(result.metrics["accuracy"], true_positive.sum() / confusion.sum())
     assert np.isclose(result.metrics["macro_f1"], f1.mean())
     assert result.metrics["test_samples"] == len(test)
+    assert set(result.metrics["feature_columns"]) == set(FEATURE_COLUMNS)
+    assert len(result.metrics["feature_importance"]) == len(result.metrics["feature_columns"])
+    assert all(
+        "permutation_score_drop" in item
+        for item in result.metrics["feature_importance"]
+    )
 
 
 def test_open_world_run_measures_unknown_detection():
@@ -86,6 +110,46 @@ def test_open_world_run_measures_unknown_detection():
     assert 0 <= metrics["open_world_macro_f1"] <= 1
     assert 0 <= metrics["unknown_detection_rate"] <= 1
     assert len(result.predictions) == metrics["known_test_samples"] + metrics["unseen_test_samples"]
+
+
+def test_packet_classifier_scores_each_packet_without_session_leakage():
+    frame = labeled_packets()
+    train, test = split_by_session(frame, random_seed=3)
+    assert set(train["session_id"]).isdisjoint(test["session_id"])
+
+    result = evaluate_packet_random_forest(
+        train, test, n_estimators=20, random_seed=3
+    )
+    assert result.metrics["analysis_unit"] == "packet"
+    assert result.metrics["test_samples"] == len(test)
+    assert result.metrics["feature_columns"] == [
+        "packet_length", "payload_length", "iat", "direction",
+        "protocol_tcp", "protocol_udp", "protocol_other",
+    ]
+    assert len(result.metrics["feature_importance"]) == 7
+    assert sum(
+        row["packets"] for row in result.metrics["packet_activity"]
+    ) == len(test)
+    assert result.metrics["confusion_matrix"]
+
+    with pytest.raises(ValueError, match="share capture sessions"):
+        evaluate_packet_random_forest(
+            train, train, n_estimators=5, random_seed=3
+        )
+
+
+def test_packet_open_world_evaluation_reports_unknown_packet_detection():
+    result, metrics = run_open_world_packets(
+        labeled_packets(), ["app-d"], threshold=0.6,
+        random_seed=3, n_estimators=20,
+    )
+    assert metrics["analysis_unit"] == "packet"
+    assert metrics["unseen_test_samples"] > 0
+    assert metrics["test_samples"] == (
+        metrics["known_test_samples"] + metrics["unseen_test_samples"]
+    )
+    assert 0 <= metrics["open_world_macro_f1"] <= 1
+    assert len(result.predictions) == metrics["test_samples"]
 
 
 def test_existing_machine_learning_training_helpers_still_work():

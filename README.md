@@ -50,6 +50,9 @@ and Full Evaluation also provide a formula-based traffic story for unlabeled dat
 
 To open the full evaluation directly after starting the app, visit
 `http://localhost:8501/?view=evaluation` (the older `?view=results` link remains supported).
+For faster page transitions, the selected flow and packet tables are reused within the
+current Streamlit session instead of being reloaded for every page; processing new data
+invalidates those session-local frames.
 
 ## Kaggle API
 
@@ -151,8 +154,9 @@ The **Machine Learning** page can run and save three labeled-flow experiments:
 ## Research-question evaluations
 
 The five RQ pages run Random Forest evaluations and save the configuration, metrics, and
-predictions to the research database. The result is calculated from the currently loaded,
-labeled flows; a page does not substitute manuscript values when the data are insufficient.
+predictions to the research database. Each supported run has a flow-level evaluation and,
+when labeled packet rows are available, a separate packet-level evaluation. A page does
+not substitute manuscript values when the data are insufficient.
 
 - **RQ1 — Controlled evaluation:** creates a session-disjoint train/test split, trains on
   the training sessions, evaluates on held-out sessions, and saves the tree count and
@@ -170,6 +174,32 @@ labeled flows; a page does not substitute manuscript values when the data are in
   `>50 Mbps` groups from the numeric `bandwidth_mbps` field. Each available group is
   evaluated and saved separately.
 
+The results page gives each RQ its own comparison formula and interpretation: RQ1
+reports session-held-out closed-world scores; RQ2 reports the held-out-environment
+Macro-F1 gap and shared-class count; RQ3 measures open-world recognition and unknown
+rejection; RQ4 reports the high-minus-low concurrency Macro-F1 difference; and RQ5
+reports each bandwidth band's difference from the low-band baseline. RQ4/RQ5 save the
+group comparison alongside each successful tier run. Packet evaluations additionally
+show test-packet counts, sizes, payload lengths, inter-arrival times, directions, and
+protocol shares by inherited application label.
+
+Each flow-level model uses all available numeric networking feature columns together.
+Its held-out feature chart compares columns individually by repeatedly shuffling one
+column at a time and measuring the Macro F1 decrease; the chart also reports the
+Random Forest's normalized impurity importance. These are predictive associations, not
+causal effects. The session split and the RQ-specific subset remain unchanged for this
+comparison.
+
+Packet-level models use one extracted IP packet per sample. Packet labels and RQ metadata
+are inherited from the matching flow using dataset, source-file, and flow identifiers.
+Packet features are length, payload length, inter-arrival time, direction, and TCP/UDP/
+other-transport indicators; IP addresses, ports, timestamps, and identifiers are not
+predictive inputs. Packet-level train/test splits keep all packets from a capture session
+together. Packet results are saved separately from flow results, so their sample counts
+and scores must not be compared as if they were the same unit of analysis. If packet rows
+cannot be matched to labeled flows or do not support a leakage-safe split, the app keeps
+the flow result and reports why packet evaluation was unavailable.
+
 RQ2 needs at least two labeled environments; RQ3 needs at least three application
 classes. RQ4 requires integer `concurrency` metadata and RQ5 requires numeric
 `bandwidth_mbps`. Use multiple labeled capture sessions per class and relevant group to
@@ -179,10 +209,29 @@ with reference or synthetic results.
 For classification evaluations, accuracy is the share of correct predictions; macro
 precision, recall, and F1 are calculated across classes with zero-division values set to
 zero. The saved confusion matrix and sample counts are included with the results. The
-**Full Evaluation** page shows manuscript-reported reference tables separately from the
-complete scalar metrics saved for each reproduced run, plus grouped macro-F1 and
-run-history charts. Runs can differ in data, split, and configuration, so the charts are
-descriptive and should not be read as a controlled learning curve.
+**Full Evaluation** page shows manuscript-reported reference tables separately from
+each saved run's chart, per-column comparison, and displayed metric formulas. Runs can
+differ in data, analysis unit, split, and configuration, so results should only be
+compared when their protocols and samples are compatible.
+
+### Dataset limitations
+
+- Packet-level labels are inherited from the matching flow. A coarse or incorrect flow
+  label is therefore repeated across that flow's packets.
+- Results reflect only the captured applications, devices, environments, sessions, and
+  conditions. Classes without sufficient independent capture sessions cannot support a
+  leakage-safe split.
+- Class imbalance, unequal packet counts, and different capture durations can distort
+  aggregate metrics. Interpret them alongside test sample counts and confusion matrices.
+- Environment, concurrency, and bandwidth metadata may be missing or inferred from
+  filenames. Cross-environment, concurrency, and bandwidth comparisons are not valid
+  without complete, consistent, and appropriately measured metadata.
+- Packet experiments cover supported extracted IP packets and packet metadata; they do
+  not decode encrypted payloads or represent every link-layer frame. Packets from the
+  same flow are correlated and are not independent capture sessions.
+- Per-column importance and formula-based tiers are dataset-relative associations.
+  Correlated features, missing values, and dataset composition can change their values;
+  neither measure establishes causality or guarantees generalization to unseen datasets.
 
 `sample_data/sample_flows.csv` is a small synthetic smoke-test fixture, not research data,
 and does not contain enough classes/sessions to run every RQ. Do not report its metrics.
