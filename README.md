@@ -320,12 +320,16 @@ the intended analysis. Do not upload or publish personal traffic without the req
 consent and review. For shared machines, consider who can read the working directory,
 database, and uploaded capture files.
 
-The supported suffix list includes `.pcap`, `.pcapng`, `.csv`, `.zip`, `.rar`, `.7z`,
-`.tar`, and `.tgz`. Archives are expanded into a sibling directory whose name begins
-with `.extracted_`; PCAP and PCAPNG files found in that directory are processed. Other
-files in an archive are ignored. CSV input is interpreted as already extracted flow
-features; it is not packet data and does not create packet-level records. A CSV archive
-can include feature rows and metadata, but it does not reconstruct the original packets.
+The uploader accepts files regardless of suffix, then validates supported content.
+PCAP and PCAPNG are recognized by file signature as well as common suffixes, including
+`.pcap`, `.pcapng`, `.cap`, `.dmp`, `.dump`, extensionless captures, and gzip-compressed
+PCAP/PCAPNG.
+Supported tabular/archive suffixes include `.csv`, `.zip`, `.rar`, `.7z`, `.tar`,
+`.tgz`, and `.tar.gz`. Archives are expanded into a sibling directory whose name begins
+with `.extracted_`; supported packet captures and CSVs inside are processed. Other files
+in an archive are ignored. CSV input is interpreted as already extracted flow features;
+it is not packet data and does not create packet-level records. A CSV archive can include
+feature rows and metadata, but it does not reconstruct the original packets.
 
 An upload is copied into a temporary local directory before processing. An existing
 directory can be scanned in addition to uploads in the same submission. Avoid pointing

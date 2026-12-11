@@ -2439,12 +2439,13 @@ elif page == "Dataset Explorer":
                 st.error(f"Kaggle download or processing failed: {exc}")
     with tabs[2]:
         st.write(
-            "Upload PCAP/PCAPNG/CSV/ZIP/RAR or enter an existing directory. "
-            "Unlabeled CSV files can be analyzed when they provide at least three "
-            "numeric networking columns."
+            "Upload PCAP/PCAPNG captures (including .cap, extensionless, or gzip-compressed "
+            "captures), CSV, or supported archives, or enter an existing directory. "
+            "Captures are recognized by extension or file signature. Unlabeled CSV files "
+            "can be analyzed when they provide at least three numeric networking columns."
         )
         uploaded = st.file_uploader(
-            "Traffic files", type=["pcap", "pcapng", "csv", "zip", "rar", "7z", "tar", "tgz"],
+            "Traffic files",
             accept_multiple_files=True,
         )
         directory = st.text_input(
@@ -2457,12 +2458,22 @@ elif page == "Dataset Explorer":
         )
         if st.button("Process files", type="primary"):
             candidate_paths = []
+            unsupported_uploads = []
             if uploaded:
                 temp_dir = Path(tempfile.mkdtemp(prefix="fingerprint_"))
                 for upload_index, item in enumerate(uploaded):
                     saved = temp_dir / f"{upload_index:04d}_{Path(item.name).name}"
                     saved.write_bytes(item.getbuffer())
-                    candidate_paths.append((saved, Path(item.name).name))
+                    source_name = Path(item.name).name
+                    if is_supported(saved):
+                        candidate_paths.append((saved, source_name))
+                    else:
+                        unsupported_uploads.append(source_name)
+            if unsupported_uploads:
+                st.warning(
+                    "Skipped unsupported upload(s): "
+                    + ", ".join(unsupported_uploads)
+                )
             if directory.strip():
                 directory_path = Path(directory).expanduser()
                 if directory_path.exists():
@@ -2477,7 +2488,11 @@ elif page == "Dataset Explorer":
                         )
                     )
             if not candidate_paths:
-                st.error("No supported files found.")
+                st.error(
+                    "No supported files found. Choose a PCAP/PCAPNG capture, CSV, "
+                    "or supported archive. If a large upload did not appear in the "
+                    "file list, process it from the Dataset directory instead."
+                )
             else:
                 dataset_id = db.register_dataset(
                     "Interactive upload",

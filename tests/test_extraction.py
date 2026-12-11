@@ -1,3 +1,5 @@
+import gzip
+import shutil
 import struct
 
 from scapy.layers.inet import IP, TCP, UDP
@@ -5,7 +7,7 @@ from scapy.layers.l2 import ARP, Ether
 from scapy.packet import Raw
 from scapy.utils import PcapNgWriter, wrpcap
 
-from src.extraction import extract_pcap
+from src.extraction import extract_pcap, is_supported
 
 
 def tcp_packet(index, reverse=False, source="10.0.0.2", destination="198.51.100.8"):
@@ -118,6 +120,51 @@ def test_extracts_pcapng_and_skips_non_ip_frames(tmp_path):
 
     assert len(packets) == 4
     assert [packet["packet_index"] for packet in packets] == [1, 2, 3, 4]
+    assert len(flows) == 1
+
+
+def test_identifies_captures_by_signature_and_reads_pcapng_with_cap_extension(tmp_path):
+    extensionless_capture = tmp_path / "capture.data"
+    wrpcap(str(extensionless_capture), [tcp_packet(0)])
+    assert is_supported(extensionless_capture)
+    assert len(extract_pcap(extensionless_capture)[0]) == 1
+
+    pcapng_capture = tmp_path / "capture.cap"
+    writer = PcapNgWriter(str(pcapng_capture))
+    writer.write(tcp_packet(0))
+    writer.close()
+
+    assert is_supported(pcapng_capture)
+    assert len(extract_pcap(pcapng_capture)[0]) == 1
+
+
+def test_identifies_and_extracts_gzip_compressed_pcap(tmp_path):
+    source = tmp_path / "source.pcap"
+    compressed = tmp_path / "capture.pcap.gz"
+    wrpcap(str(source), [tcp_packet(0), tcp_packet(1)])
+    with source.open("rb") as input_file, gzip.open(compressed, "wb") as output_file:
+        shutil.copyfileobj(input_file, output_file)
+
+    assert is_supported(compressed)
+    packets, flows = extract_pcap(compressed)
+
+    assert len(packets) == 2
+    assert len(flows) == 1
+
+
+def test_identifies_and_extracts_gzip_compressed_pcapng(tmp_path):
+    source = tmp_path / "source.pcapng"
+    compressed = tmp_path / "capture.pcapng.gz"
+    writer = PcapNgWriter(str(source))
+    writer.write(tcp_packet(0))
+    writer.close()
+    with source.open("rb") as input_file, gzip.open(compressed, "wb") as output_file:
+        shutil.copyfileobj(input_file, output_file)
+
+    assert is_supported(compressed)
+    packets, flows = extract_pcap(compressed)
+
+    assert len(packets) == 1
     assert len(flows) == 1
 
 

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import ipaddress
 import json
 import re
 import shutil
 import stat
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 from pathlib import PurePosixPath, PureWindowsPath
@@ -17,14 +19,46 @@ from scapy.all import PcapReader, PcapNgReader, TCP, UDP, IP
 from .features import bidirectional_flows, packet_record
 
 
-SUPPORTED_EXTENSIONS = {".pcap", ".pcapng", ".csv", ".zip", ".rar", ".7z", ".tar", ".tgz"}
+SUPPORTED_EXTENSIONS = {
+    ".pcap", ".pcapng", ".cap", ".dmp", ".dump", ".csv",
+    ".zip", ".rar", ".7z", ".tar", ".tgz",
+}
 ARCHIVE_EXTENSIONS = {".zip", ".rar", ".7z", ".tar", ".tgz", ".tar.gz"}
-CAPTURE_EXTENSIONS = {".pcap", ".pcapng", ".csv"}
+CAPTURE_EXTENSIONS = {
+    ".pcap", ".pcapng", ".cap", ".dmp", ".dump", ".pcap.gz", ".pcapng.gz", ".csv",
+}
+PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+PCAP_MAGIC = {
+    b"\xa1\xb2\xc3\xd4",
+    b"\xd4\xc3\xb2\xa1",
+    b"\xa1\xb2\x3c\x4d",
+    b"\x4d\x3c\xb2\xa1",
+}
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _capture_format(path: Path) -> str | None:
+    try:
+        with path.open("rb") as source:
+            magic = source.read(4)
+        if magic[:2] == GZIP_MAGIC:
+            with gzip.open(path, "rb") as source:
+                magic = source.read(4)
+    except (OSError, EOFError):
+        return None
+    if magic == PCAPNG_MAGIC:
+        return "pcapng"
+    if magic in PCAP_MAGIC:
+        return "pcap"
+    return None
 
 
 def is_supported(path: str | Path) -> bool:
     path = Path(path)
-    return path.name.lower().endswith(".tar.gz") or path.suffix.lower() in SUPPORTED_EXTENSIONS
+    lowered_name = path.name.lower()
+    if lowered_name.endswith(".tar.gz") or path.suffix.lower() in SUPPORTED_EXTENSIONS:
+        return True
+    return _capture_format(path) is not None
 
 
 def normalized_flow_key(src_ip: str, dst_ip: str, src_port: int,
@@ -98,20 +132,44 @@ def extract_pcap(
 ) -> tuple[list[dict], list[dict]]:
     path = Path(path)
     capture_name = source_name or path.name
-    if path.suffix.lower() == ".pcapng":
-        reader = PcapNgReader(str(path))
-    else:
-        reader = PcapReader(str(path))
-
+    reader_path = path
+    temporary_capture = None
+    reader = None
     records: list[dict] = []
     try:
+        with path.open("rb") as source:
+            is_gzip = source.read(2) == GZIP_MAGIC
+        if is_gzip:
+            with gzip.open(path, "rb") as source:
+                with tempfile.NamedTemporaryFile(
+                    prefix="fingerprint_capture_",
+                    suffix=".pcap",
+                    delete=False,
+                ) as temporary:
+                    temporary_capture = Path(temporary.name)
+                    shutil.copyfileobj(source, temporary)
+            reader_path = temporary_capture
+
+        capture_format = _capture_format(reader_path)
+        if capture_format is None:
+            raise ValueError(
+                f"{path.name} does not contain a supported PCAP or PCAPNG signature."
+            )
+        reader = (
+            PcapNgReader(str(reader_path))
+            if capture_format == "pcapng"
+            else PcapReader(str(reader_path))
+        )
         for packet_index, packet in enumerate(reader):
             record = packet_record(packet, packet_index)
             if record:
                 record["file_name"] = capture_name
                 records.append(record)
     finally:
-        reader.close()
+        if reader is not None:
+            reader.close()
+        if temporary_capture is not None:
+            temporary_capture.unlink(missing_ok=True)
 
     if not records:
         return [], []
@@ -138,7 +196,10 @@ def extract_pcap(
 
 def _archive_suffix(path: Path) -> str:
     lowered_name = path.name.lower()
-    return ".tar.gz" if lowered_name.endswith(".tar.gz") else path.suffix.lower()
+    for suffix in (".tar.gz", ".pcapng.gz", ".pcap.gz"):
+        if lowered_name.endswith(suffix):
+            return suffix
+    return path.suffix.lower()
 
 
 def _safe_archive_target(destination: Path, member_name: str) -> Path:
@@ -228,7 +289,7 @@ def iter_archive_files(
         depth: int,
     ) -> Iterator[tuple[Path, str]]:
         suffix = _archive_suffix(candidate)
-        if suffix in CAPTURE_EXTENSIONS:
+        if suffix in CAPTURE_EXTENSIONS or _capture_format(candidate) is not None:
             yield candidate, source_name
             return
         if suffix not in ARCHIVE_EXTENSIONS:
