@@ -4,7 +4,9 @@ import pytest
 from src.analysis import (
     choose_packet_size_comparison_column,
     normalize_network_columns,
+    per_class_f1_scores,
     profile_traffic_flows,
+    rank_packet_columns,
     summarize_packet_timing,
 )
 from src.models import prepare_train_test
@@ -42,6 +44,29 @@ def test_packet_size_comparison_chooses_reproducible_available_column():
     assert choose_packet_size_comparison_column(
         packets[["packet_length"]], random_seed=17
     ) is None
+
+
+def test_packet_column_ranks_are_descending_and_ties_share_the_minimum_rank():
+    packets = pd.DataFrame({
+        "packet_length": [150, 150, 120, 80],
+        "payload_length": [90, 60, 90, 30],
+    })
+
+    ranked = rank_packet_columns(packets, ("packet_length", "payload_length"))
+
+    assert ranked["packet_length_rank_desc"].tolist() == [1, 1, 3, 4]
+    assert ranked["payload_length_rank_desc"].tolist() == [1, 3, 1, 4]
+
+
+def test_per_class_f1_scores_derive_from_confusion_counts():
+    scores = per_class_f1_scores(
+        [[5, 1], [2, 2]],
+        ["app-a", "app-b"],
+    )
+
+    assert scores["application"].tolist() == ["app-a", "app-b"]
+    assert scores["f1_score"].tolist() == pytest.approx([10 / 13, 4 / 7])
+    assert scores["test_packets"].tolist() == [6, 4]
 
 
 def test_packet_timing_summary_reports_interarrival_and_capture_elapsed_time():

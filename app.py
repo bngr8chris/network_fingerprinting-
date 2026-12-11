@@ -15,7 +15,9 @@ import streamlit as st
 from src.analysis import (
     choose_packet_size_comparison_column,
     normalize_network_columns,
+    per_class_f1_scores,
     profile_traffic_flows,
+    rank_packet_columns,
     summarize_packet_timing,
 )
 from src.database import ResearchDatabase
@@ -639,6 +641,92 @@ def render_rq_data_analysis(frame, page, packet_frame=None):
                 r"\quad\text{(no tied ranks)}",
             ),
         )
+        ranked_columns = rank_packet_columns(comparison, columns)
+        rank_labels = {
+            f"{column}_rank_desc": f"{column} rank (descending)"
+            for column in columns
+        }
+        ranked_columns = ranked_columns.rename(columns=rank_labels)
+        packet_details = [
+            column for column in ("file_name", "packet_index", "application")
+            if column in packet_frame
+        ]
+        if packet_details:
+            ranked_columns = ranked_columns.join(
+                packet_frame.loc[ranked_columns.index, packet_details]
+            )
+        top_ranked = ranked_columns.sort_values(
+            "packet_length rank (descending)"
+        ).head(20)
+        st.subheader("Packet and size ranking")
+        st.write(
+            "Ranks are calculated across all complete packet rows in the selected "
+            "datasets. Rank 1 is the largest value; tied values share the same rank. "
+            "The chart and table show the 20 packets with the largest packet lengths."
+        )
+        rank_hover_columns = [
+            column for column in (
+                "iat rank (descending)",
+                f"{random_column} rank (descending)",
+                "file_name",
+                "packet_index",
+                "application",
+            )
+            if column in top_ranked
+        ]
+        st.plotly_chart(
+            px.bar(
+                top_ranked,
+                x="packet_length rank (descending)",
+                y="packet_length",
+                color=random_column,
+                hover_data=rank_hover_columns,
+                labels={
+                    "packet_length rank (descending)": "Packet-length rank",
+                    "packet_length": "Packet length (bytes)",
+                    random_column: f"Selected size-like column: {random_column}",
+                },
+                title="RQ1 — largest packets with descending size ranks",
+            ),
+            use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each bar represents one of the 20 largest complete packet records, "
+                "ordered by descending packet length; its color shows the selected "
+                f"size-like value `{random_column}`.",
+                "Hover details include the other column ranks and capture/label fields "
+                "when available. The table below lists the packet's values and ranks "
+                "for inter-arrival time, packet length, and the selected size column.",
+                "Ranks compare values across the selected dataset set, not within a "
+                "single capture. Ties share a rank, and size rankings are descriptive "
+                "rather than evidence of application identity or causation.",
+            ),
+            (
+                r"R_j(i)=1+\#\{k:X_{k,j}>X_{i,j}\}",
+                r"j\in\{\mathrm{packet\ length},\mathrm{IAT},"
+                r"\mathrm{selected\ size\ column}\}",
+            ),
+        )
+        ranked_table_columns = [
+            column for column in (
+                "file_name",
+                "packet_index",
+                "application",
+                "packet_length",
+                f"{random_column}",
+                "iat",
+                "packet_length rank (descending)",
+                f"{random_column} rank (descending)",
+                "iat rank (descending)",
+            )
+            if column in top_ranked
+        ]
+        st.dataframe(
+            top_ranked[ranked_table_columns],
+            use_container_width=True,
+            hide_index=True,
+        )
         size_column = columns[2]
         st.latex(
             r"\Delta t_i=t_i-t_{i-1},\qquad "
@@ -942,6 +1030,130 @@ def render_confusion_matrix(metrics, title):
     )
 
 
+def render_rq1_f1_charts(metrics, title):
+    score_rows = []
+    for key, split in (
+        ("training_macro_f1", "Training"),
+        ("macro_f1", "Held-out test"),
+    ):
+        score = metrics.get(key)
+        if isinstance(score, (int, float, np.number)) and np.isfinite(score):
+            score_rows.append({"Split": split, "Macro F1": float(score)})
+    if score_rows:
+        st.plotly_chart(
+            px.bar(
+                pd.DataFrame(score_rows),
+                x="Split",
+                y="Macro F1",
+                color="Split",
+                range_y=[0, 1],
+                title=f"{title} — Macro F1 by evaluation split",
+            ),
+            use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "The bars compare Macro F1 on the training data and the held-out test "
+                "data for this RQ1 run.",
+                "Macro F1 computes F1 separately for each application class and then "
+                "averages the class scores equally, so large classes do not dominate "
+                "the average solely by packet count.",
+                "Training F1 is measured on data used to fit the model; held-out F1 is "
+                "the more relevant estimate for this split. A gap is descriptive and "
+                "does not establish performance on a new capture environment.",
+            ),
+            (
+                r"F_{1,k}=\frac{2P_kR_k}{P_k+R_k}",
+                r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_{k=1}^{K}F_{1,k}",
+                r"\Delta F_1=F_{1,\mathrm{training}}-F_{1,\mathrm{held\text{-}out}}",
+            ),
+        )
+
+    confusion = metrics.get("confusion_matrix")
+    labels = metrics.get("class_labels")
+    if not isinstance(confusion, list) or not isinstance(labels, list):
+        return
+    matrix = np.asarray(confusion)
+    if (
+        matrix.ndim != 2
+        or matrix.shape[0] != matrix.shape[1]
+        or matrix.shape[0] != len(labels)
+        or matrix.shape[0] == 0
+    ):
+        return
+    class_scores = per_class_f1_scores(confusion, labels)
+    st.plotly_chart(
+        px.bar(
+            class_scores,
+            x="application",
+            y="f1_score",
+            hover_data=["test_packets"],
+            range_y=[0, 1],
+            labels={
+                "application": "Application class",
+                "f1_score": "Held-out F1 score",
+                "test_packets": "Actual test packets",
+            },
+            title=f"{title} — held-out F1 by application class",
+        ),
+        use_container_width=True,
+    )
+    render_chart_explanation(
+        (
+            "Each bar shows the held-out F1 score for one application class. Hover "
+            "data reports the actual test-packet support for that class.",
+            "Class F1 combines precision and recall: precision reflects how many "
+            "predictions for the class were correct, while recall reflects how many "
+            "actual class packets were found.",
+            "The chart is derived from this run's confusion matrix. A class with "
+            "little test support can have an unstable score, so read F1 with packet "
+            "counts and the confusion matrix.",
+        ),
+        (
+            r"F_{1,k}=\frac{2TP_k}{2TP_k+FP_k+FN_k}",
+            r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_{k=1}^{K}F_{1,k}",
+        ),
+    )
+
+
+def render_saved_rq1_f1_charts(dataset_ids):
+    if not dataset_ids:
+        return
+    experiments = db.get_experiments()
+    if experiments.empty:
+        return
+
+    selected_ids = tuple(sorted(int(value) for value in dataset_ids))
+    latest_by_unit = {}
+    for _, experiment in experiments.iterrows():
+        if str(experiment["rq"] or "").split(maxsplit=1)[0] != "RQ1":
+            continue
+        configuration = experiment["configuration"]
+        saved_ids = configuration.get("dataset_ids")
+        if (
+            not isinstance(saved_ids, list)
+            or tuple(sorted(int(value) for value in saved_ids)) != selected_ids
+        ):
+            continue
+        metrics = experiment["metrics"]
+        unit = metrics.get("analysis_unit", "flow")
+        if unit not in {"flow", "packet"} or unit in latest_by_unit:
+            continue
+        latest_by_unit[unit] = (experiment, metrics)
+
+    if not latest_by_unit:
+        return
+    st.subheader("Saved RQ1 F1 scores for the selected datasets")
+    for unit in ("flow", "packet"):
+        if unit not in latest_by_unit:
+            continue
+        experiment, metrics = latest_by_unit[unit]
+        render_rq1_f1_charts(
+            metrics,
+            f"Saved {unit}-level RQ1 run — {experiment['name']}",
+        )
+
+
 def render_packet_risk(metrics, title):
     histogram = metrics.get("packet_risk_histogram")
     by_prediction = metrics.get("packet_risk_by_prediction")
@@ -1080,6 +1292,8 @@ def save_packet_experiment(name, rq, configuration, result, metrics=None):
         "individual test packets. Packets from a capture session remain in the "
         "same train or test partition."
     )
+    if rq == "RQ1":
+        render_rq1_f1_charts(metrics, name)
     render_packet_activity(metrics, name)
     if rq == "RQ3":
         render_packet_risk(metrics, name)
@@ -1253,6 +1467,7 @@ def render_saved_experiment_chart(metrics, rq, title):
         return "formula"
 
     if rq == "RQ1":
+        render_rq1_f1_charts(metrics, title)
         render_confusion_matrix(metrics, f"{title} — actual vs predicted")
         return "classification"
 
@@ -2181,6 +2396,8 @@ elif page.startswith("RQ"):
         labeled_packet_df if not labeled_packet_df.empty else page_packets
     )
     render_rq_data_analysis(df, page, packet_analysis_df)
+    if page.startswith("RQ1"):
+        render_saved_rq1_f1_charts(selected_dataset_ids())
     if df.empty:
         st.info(
             "No flow rows are available for supervised experiments. Load labeled "
@@ -2213,6 +2430,9 @@ elif page.startswith("RQ"):
                     )
                     st.success("RQ1 evaluation completed and saved.")
                     st.json(result.metrics)
+                    render_rq1_f1_charts(
+                        result.metrics, "RQ1 session-held-out baseline"
+                    )
                     render_feature_importance(
                         result.metrics, "RQ1 session-held-out baseline"
                     )

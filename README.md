@@ -169,8 +169,11 @@ results.
 - **RQ1 — Packet-column comparison:** compares packet inter-arrival time (`iat`), packet
   length (`packet_length`), and a reproducibly selected available size-like column
   (currently `payload_length`). Its scatter plot and Spearman-correlation heatmap show
-  how the three columns relate. The packet Random Forest uses only those three selected
-  columns and keeps capture sessions disjoint between training and test.
+  how the three columns relate. A ranked packet table and chart show the 20 largest
+  packets and their descending ranks across the selected size and timing columns. RQ1
+  also charts training versus held-out Macro F1 and held-out F1 by application class.
+  The packet Random Forest uses only those three selected columns and keeps capture
+  sessions disjoint between training and test.
 - **RQ2 — Packet timing:** plots positive inter-arrival gaps by capture and total
   observed capture duration, calculated as the last timestamp minus the first timestamp.
   The existing cross-environment classifier remains supplementary and requires at least

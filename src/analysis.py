@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 
@@ -68,6 +70,59 @@ def choose_packet_size_comparison_column(
     if not candidates:
         return None
     return str(np.random.default_rng(random_seed).choice(candidates))
+
+
+def rank_packet_columns(
+    frame: pd.DataFrame,
+    columns: Sequence[str],
+) -> pd.DataFrame:
+    """Add descending, competition-style ranks for numeric packet columns."""
+    missing_columns = [column for column in columns if column not in frame]
+    if missing_columns:
+        raise ValueError(
+            "Cannot rank missing packet columns: " + ", ".join(missing_columns)
+        )
+
+    ranked = frame.copy()
+    for column in columns:
+        values = pd.to_numeric(ranked[column], errors="coerce").replace(
+            [np.inf, -np.inf], np.nan
+        )
+        ranked[f"{column}_rank_desc"] = values.rank(
+            method="min", ascending=False
+        ).astype("Int64")
+    return ranked
+
+
+def per_class_f1_scores(
+    confusion: Sequence[Sequence[int]],
+    labels: Sequence[str],
+) -> pd.DataFrame:
+    """Calculate per-class F1 and support from a labeled confusion matrix."""
+    matrix = np.asarray(confusion, dtype=float)
+    if (
+        matrix.ndim != 2
+        or matrix.shape[0] == 0
+        or matrix.shape[0] != matrix.shape[1]
+        or len(labels) != matrix.shape[0]
+    ):
+        raise ValueError("A square confusion matrix and one label per class are required.")
+
+    true_positives = np.diag(matrix)
+    actual_support = matrix.sum(axis=1)
+    predicted_support = matrix.sum(axis=0)
+    denominator = actual_support + predicted_support
+    f1_scores = np.divide(
+        2 * true_positives,
+        denominator,
+        out=np.zeros_like(true_positives),
+        where=denominator > 0,
+    )
+    return pd.DataFrame({
+        "application": list(labels),
+        "f1_score": f1_scores,
+        "test_packets": actual_support.astype(int),
+    })
 
 
 def summarize_packet_timing(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
