@@ -1583,7 +1583,7 @@ def render_experiment_formulas(metrics, formula_type, rq=None):
 
 pages = [
     "Research Overview", "Dataset Explorer", "Network Trace Analysis",
-    "Network Fingerprinting", "Packet Extraction",
+    "Network Fingerprinting", "Packet Extraction", "Architecture & Pipeline",
     "RQ1 - Controlled Evaluation", "RQ2 - Cross-Environment",
     "Full Evaluation", "Methodology", "Conclusion",
 ]
@@ -1593,9 +1593,18 @@ requested_pages = {
     "trace": "Network Trace Analysis",
     "evaluation": "Full Evaluation",
     "results": "Full Evaluation",
+    "architecture": "Architecture & Pipeline",
+    "pipeline": "Architecture & Pipeline",
+    "rq1": "RQ1 - Controlled Evaluation",
+    "rq2": "RQ2 - Cross-Environment",
+    "methodology": "Methodology",
 }
 default_page = requested_pages.get(requested_view, pages[0])
-if (
+requested_page = requested_pages.get(requested_view)
+if requested_page is not None:
+    st.session_state.navigation = requested_page
+    del st.query_params["view"]
+elif (
     "navigation" not in st.session_state
     or st.session_state.navigation not in pages
 ):
@@ -1686,6 +1695,29 @@ if page == "Research Overview":
             args=(target,),
         )
 
+    st.subheader("Architecture and research-question guides")
+    guide_columns = st.columns(3)
+    guide_columns[0].link_button(
+        "Architecture map and pipeline",
+        "?view=architecture",
+        use_container_width=True,
+    )
+    guide_columns[1].link_button(
+        "Review RQ1 — packet columns",
+        "?view=rq1",
+        use_container_width=True,
+    )
+    guide_columns[2].link_button(
+        "Review RQ2 — packet timing",
+        "?view=rq2",
+        use_container_width=True,
+    )
+    st.caption(
+        "The architecture guide maps capture ingestion through packet tracing, "
+        "fingerprint analysis, and saved results. RQ1 and RQ2 provide detailed "
+        "worked reviews of packet fields, timing measurements, and interpretation."
+    )
+
     if overview_flows.empty:
         st.info(
             "The counts above start at zero. Load a PCAP, PCAPNG, or CSV dataset "
@@ -1768,6 +1800,109 @@ if page == "Research Overview":
         use_container_width=True,
         on_click=navigate_to,
         args=("Conclusion",),
+    )
+
+elif page == "Architecture & Pipeline":
+    st.title("Architecture map and packet-analysis pipeline")
+    st.write(
+        "This page maps how capture files become packet traces, flow fingerprints, "
+        "research-question analyses, and saved results. Use the home-page links or "
+        "the buttons below to open the detailed RQ1 and RQ2 reviews."
+    )
+
+    st.subheader("Architecture mapping diagram")
+    architecture_map = r"""
+    digraph architecture {
+      graph [rankdir=LR, bgcolor="transparent", pad=0.25, nodesep=0.45, ranksep=0.65];
+      node [shape=box, style="rounded,filled", fontname="Arial",
+            color="#385b85", fillcolor="#eef4ff", margin="0.16,0.10"];
+      edge [color="#52677f", arrowsize=0.75];
+
+      sources [label="Capture and tabular sources\nPCAP · PCAPNG · CSV"];
+      ingest [label="Dataset Explorer\nvalidation · provenance"];
+      extract [label="Packet extraction\nIPv4 metadata · timestamps"];
+      records [label="Stored records\npackets · bidirectional flows"];
+      select [label="Dataset selection\nsession-local frame cache"];
+      trace [label="Packet tracing\nlength · payload · protocol · direction · IAT"];
+      fingerprint [label="Network fingerprinting\nflow size · timing · direction features"];
+      rq1 [label="RQ1\npacket-column comparison"];
+      rq2 [label="RQ2\npacket gaps · capture duration"];
+      models [label="Supervised analysis\nsession/environment splits"];
+      results [label="Results and charts\nformulas · saved runs · conclusion"];
+
+      sources -> ingest -> extract -> records -> select;
+      select -> trace;
+      select -> fingerprint;
+      trace -> rq1;
+      trace -> rq2;
+      fingerprint -> models;
+      rq1 -> results;
+      rq2 -> results;
+      models -> results;
+    }
+    """
+    st.graphviz_chart(architecture_map, use_container_width=True)
+    st.caption(
+        "The diagram separates packet-level observations from aggregated flow "
+        "fingerprints. IP addresses, ports, capture timestamps, and identifiers are "
+        "retained for trace review but excluded from predictive feature inputs."
+    )
+
+    st.subheader("Processing pipeline")
+    pipeline_diagram = r"""
+    digraph pipeline {
+      graph [rankdir=TB, bgcolor="transparent", pad=0.25, nodesep=0.35, ranksep=0.45];
+      node [shape=box, style="rounded,filled", fontname="Arial",
+            color="#39745b", fillcolor="#effaf3", margin="0.18,0.11"];
+      edge [color="#52677f", arrowsize=0.75];
+
+      input [label="1. Select capture or CSV data"];
+      parse [label="2. Extract supported IP packet metadata"];
+      derive [label="3. Derive packet timing and bidirectional flows"];
+      select [label="4. Select datasets and validate labels / sessions"];
+      questions [label="5. Run RQ1 column review or RQ2 timing review"];
+      features [label="6. Build leakage-aware packet / flow features"];
+      evaluate [label="7. Fit and evaluate on held-out data"];
+      report [label="8. Show charts, formulas, limitations, and saved results"];
+
+      input -> parse -> derive -> select -> questions -> features -> evaluate -> report;
+    }
+    """
+    st.graphviz_chart(pipeline_diagram, use_container_width=True)
+
+    st.subheader("Packet tracing and network fingerprinting")
+    st.markdown(
+        "**Packet tracing** follows the supported packets recorded in a capture. "
+        "For each packet, this app exposes metadata such as timestamp, packet length, "
+        "payload length, protocol, direction, source capture, and inter-arrival time. "
+        "These observations do not decode encrypted application payloads.\n\n"
+        "**Network fingerprinting** summarizes observable traffic patterns—such as "
+        "packet sizes, timing gaps, and direction—into flow or packet features. "
+        "Experiments compare or classify those patterns; they do not prove application "
+        "identity from encryption contents or establish causation."
+    )
+    review_columns = st.columns(2)
+    review_columns[0].markdown("**RQ1 review**")
+    review_columns[0].write(
+        "Compare inter-arrival time, packet length, and one selected size-like field. "
+        "Review the scatter plot and rank-correlation heatmap, then interpret the "
+        "session-held-out model separately from correlation."
+    )
+    review_columns[0].link_button(
+        "Open detailed RQ1 review",
+        "?view=rq1",
+        use_container_width=True,
+    )
+    review_columns[1].markdown("**RQ2 review**")
+    review_columns[1].write(
+        "Compare positive adjacent-packet time gaps across captures, inspect labeled "
+        "packet columns in the scatter plot, and review each capture's observed "
+        "first-to-last duration. These gaps are not one-way latency or RTT."
+    )
+    review_columns[1].link_button(
+        "Open detailed RQ2 review",
+        "?view=rq2",
+        use_container_width=True,
     )
 
 elif page == "Dataset Explorer":

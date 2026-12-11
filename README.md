@@ -52,6 +52,10 @@ packet frames and redraws the packet charts against that selection.
 
 To open the full evaluation directly after starting the app, visit
 `http://localhost:8501/?view=evaluation` (the older `?view=results` link remains supported).
+The Research Overview home page also links to the architecture map and pipeline, and to
+the detailed RQ1 and RQ2 reviews. These views can be opened directly at
+`http://localhost:8501/?view=architecture` (or `?view=pipeline`),
+`http://localhost:8501/?view=rq1`, and `http://localhost:8501/?view=rq2`.
 For faster page transitions, the selected flow and packet tables are reused within the
 current Streamlit session instead of being reloaded for every page; processing new data
 invalidates those session-local frames.
@@ -283,6 +287,11 @@ and evaluation pages. If the app is opened with `?view=evaluation` or its older
 `?view=results` alias in a fresh session, Full Evaluation is selected directly.
 `?view=trace` selects Network Trace Analysis. The shortcuts update the sidebar selection
 through Streamlit callbacks, so the selected view and visible page remain synchronized.
+The home page also links to **Architecture & Pipeline**, **RQ1**, and **RQ2**. Their
+`?view=architecture`, `?view=rq1`, and `?view=rq2` links open those guides directly.
+Architecture & Pipeline maps data ingestion through packet tracing, fingerprint features,
+evaluation, and reporting. Its RQ1 and RQ2 review links explain packet fields, timing
+measurements, and how to interpret the experiments.
 
 ### Dataset Explorer: choosing and preparing data
 
