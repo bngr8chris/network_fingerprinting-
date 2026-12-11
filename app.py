@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.analysis import (
+    build_rq3_packet_comparison,
     choose_packet_size_comparison_column,
     normalize_network_columns,
     per_class_f1_scores,
@@ -79,6 +80,15 @@ SAMPLE_KAGGLE_DATASETS = {
         "description": "Raw IoT attack captures; suitable for packet tracing and exploratory profiles, not application-identity labels.",
     },
 }
+
+RQ3_MODEL_REFERENCE = pd.DataFrame([
+    {"Model": model, "Closed F1": closed, "Open F1": opened, "Unseen FPR": fpr}
+    for model, closed, opened, fpr in [
+        ("Random Forest", 0.771, 0.528, 0.342),
+        ("1D-CNN", 0.814, 0.573, 0.295),
+        ("FOAP", 0.842, 0.718, 0.146),
+    ]
+])
 
 
 if "selected_dataset_ids" not in st.session_state:
@@ -1152,6 +1162,256 @@ def render_saved_rq1_f1_charts(dataset_ids):
             metrics,
             f"Saved {unit}-level RQ1 run — {experiment['name']}",
         )
+
+
+def render_rq3_packet_comparison(packet_frame):
+    st.subheader("RQ3 — packet rates and deviation from a capture baseline")
+    if packet_frame.empty:
+        st.info("RQ3 needs packet rows with timestamps and packet lengths.")
+        return
+    try:
+        comparison, excluded_rows = build_rq3_packet_comparison(packet_frame)
+    except ValueError as exc:
+        st.info(str(exc))
+        return
+    if excluded_rows:
+        st.warning(
+            f"Excluded {excluded_rows:,} packet row(s) with missing or invalid "
+            "timestamps or packet lengths from this comparison."
+        )
+    if comparison.empty:
+        st.info("No packet rows have the timestamp and packet-length values required for RQ3.")
+        return
+
+    st.write(
+        "Each capture uses its first valid packet as the reference row. Packet rate "
+        "is the reciprocal of the positive gap since the preceding packet; byte rate "
+        "divides the current packet length by that same observed gap. Capture elapsed "
+        "time is measured from the first packet timestamp. This per-packet byte-rate "
+        "proxy is not link capacity or a direct throughput measurement."
+    )
+    distance_features = ["packet_length"]
+    if (
+        "payload_length" in comparison
+        and comparison["payload_length"].notna().any()
+    ):
+        distance_features.append("payload_length")
+    distance_features.append("interarrival_seconds")
+    st.write(
+        "The baseline deviation is the Euclidean distance between each packet and "
+        "its capture's first packet after scaling "
+        f"{', '.join(distance_features)} by that capture's standard deviation. "
+        "This is a statistical feature-distance proxy, not geographic distance, "
+        "router-hop count, or physical packet travel distance."
+    )
+
+    chart_data = comparison.dropna(
+        subset=[
+            "packet_rate_pps",
+            "byte_rate_Bps",
+            "baseline_feature_distance",
+        ]
+    )
+    if chart_data.empty:
+        st.info(
+            "No positive inter-arrival gaps are available for the RQ3 rate chart. "
+            "The first packet in each capture is a baseline and has no preceding gap."
+        )
+    else:
+        eligible_chart_rows = len(chart_data)
+        if eligible_chart_rows > 10000:
+            chart_data = chart_data.sample(n=10000, random_state=42)
+        hover_columns = [
+            column for column in (
+                "dataset_id",
+                "file_name",
+                "packet_index",
+                "payload_length",
+                "interarrival_seconds",
+                "capture_elapsed_seconds",
+                "byte_rate_Bps",
+                "packet_rate_pps_rank_desc",
+                "byte_rate_Bps_rank_desc",
+                "baseline_feature_distance_rank_desc",
+            )
+            if column in chart_data
+        ]
+        st.plotly_chart(
+            px.scatter(
+                chart_data,
+                x="capture_elapsed_seconds",
+                y="baseline_feature_distance",
+                color="packet_rate_pps",
+                size="packet_length",
+                hover_data=hover_columns,
+                color_continuous_scale="Viridis",
+                size_max=18,
+                labels={
+                    "capture_elapsed_seconds": "Elapsed capture time (seconds)",
+                    "baseline_feature_distance": (
+                        "Standardized feature distance from first packet (proxy)"
+                    ),
+                    "packet_rate_pps": "Packet rate (packets/second)",
+                    "packet_length": "Packet length (bytes)",
+                },
+                title=(
+                    "RQ3 — elapsed capture time vs baseline deviation "
+                    "(size and packet rate encoded)"
+                ),
+            ),
+            use_container_width=True,
+        )
+        render_chart_explanation(
+            (
+                "Each point is a packet with a positive preceding time gap. The "
+                "horizontal position is elapsed capture time and the vertical "
+                "position is standardized deviation from the first packet.",
+                "Marker size encodes packet length and color encodes packet rate. "
+                "Hover details include byte rate, payload size, packet identity, "
+                "and descending ranks when those fields are available.",
+                "The first packet is excluded from this rate chart because it has no "
+                "preceding interval; it remains the baseline used for distance. "
+                "Rows are compared within captures, and the deviation score is not "
+                "physical network distance or measured end-to-end latency. The "
+                "per-packet byte-rate proxy is not link capacity.",
+            ),
+            (
+                r"r_i=\frac{1}{\Delta t_i},\qquad "
+                r"r_i\text{ is defined only for }\Delta t_i>0",
+                r"B_i=\frac{L_i}{\Delta t_i}\quad\text{bytes/second}",
+                r"D_{i,c}=\sqrt{\sum_j"
+                r"\left(\frac{x_{i,j}-x_{b(c),j}}{s_{c,j}}\right)^2}",
+            ),
+        )
+    chart_eligible_count = len(
+        comparison.dropna(
+            subset=[
+                "packet_rate_pps",
+                "byte_rate_Bps",
+                "baseline_feature_distance",
+            ]
+        )
+    )
+    st.caption(
+        f"The chart includes {chart_eligible_count:,} rows with positive time gaps "
+        "and complete baseline features. Rows with zero gaps have undefined rates; "
+        "rows missing a distance feature have no baseline distance. The first valid "
+        "packet in each capture remains the reference row."
+    )
+
+    st.subheader("RQ3 packet speed and deviation ranks")
+    rank_choices = {
+        "Farthest from first-packet baseline": "baseline_feature_distance_rank_desc",
+        "Fastest packet rate": "packet_rate_pps_rank_desc",
+        "Highest byte rate": "byte_rate_Bps_rank_desc",
+    }
+    selected_rank = st.selectbox(
+        "Order packet rows by",
+        list(rank_choices),
+        key="rq3_packet_rank_order",
+    )
+    rank_column = rank_choices[selected_rank]
+    ranked_rows = comparison.sort_values(
+        rank_column, ascending=True, na_position="last"
+    ).head(20)
+    table_columns = [
+        column for column in (
+            "dataset_id",
+            "file_name",
+            "packet_index",
+            "baseline_packet_index",
+            "packet_length",
+            "payload_length",
+            "interarrival_seconds",
+            "capture_elapsed_seconds",
+            "packet_rate_pps",
+            "packet_rate_pps_rank_desc",
+            "byte_rate_Bps",
+            "byte_rate_Bps_rank_desc",
+            "baseline_feature_distance",
+            "baseline_feature_distance_rank_desc",
+        )
+        if column in ranked_rows
+    ]
+    ranked_table = ranked_rows[table_columns].rename(columns={
+        "dataset_id": "Dataset ID",
+        "file_name": "Capture",
+        "packet_index": "Packet row",
+        "baseline_packet_index": "Baseline packet row",
+        "packet_length": "Packet length (bytes)",
+        "payload_length": "Payload length (bytes)",
+        "interarrival_seconds": "Inter-arrival time (seconds)",
+        "capture_elapsed_seconds": "Elapsed capture time (seconds)",
+        "packet_rate_pps": "Packet rate (packets/second)",
+        "packet_rate_pps_rank_desc": "Packet-rate rank",
+        "byte_rate_Bps": "Byte rate (bytes/second)",
+        "byte_rate_Bps_rank_desc": "Byte-rate rank",
+        "baseline_feature_distance": "Baseline feature distance (proxy)",
+        "baseline_feature_distance_rank_desc": "Distance rank",
+    })
+    st.dataframe(
+        ranked_table,
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(
+        "Rank 1 is the fastest, highest-byte-rate, or farthest-from-baseline row, "
+        "depending on the selected ordering. Ranks are calculated within each capture; "
+        "ties share a rank. The first packet has no speed rank."
+    )
+
+
+def render_rq3_model_reference_comparison():
+    st.subheader("RQ3 model comparison — manuscript reference")
+    st.write(
+        "The reference chart compares three model families: Random Forest combines "
+        "engineered feature splits across decision trees; 1D-CNN learns local patterns "
+        "from ordered packet-size and inter-arrival sequences; FOAP uses class-centroid "
+        "cosine similarity with a rejection threshold. They differ in both model and "
+        "feature representation, so the scores are not an architecture-only comparison."
+    )
+    st.write(
+        "These values are manuscript-reported references, not results measured from "
+        "the selected captures. The app's locally reproduced open-world packet runner "
+        "currently uses Random Forest; it does not claim locally reproduced CNN or "
+        "FOAP open-world scores."
+    )
+    reference_plot = RQ3_MODEL_REFERENCE.melt(
+        id_vars="Model",
+        var_name="Metric",
+        value_name="Score",
+    )
+    st.plotly_chart(
+        px.bar(
+            reference_plot,
+            x="Model",
+            y="Score",
+            color="Metric",
+            barmode="group",
+            range_y=[0, 1],
+            title="RQ3 — reported model scores for open-world prediction",
+        ),
+        use_container_width=True,
+    )
+    render_chart_explanation(
+        (
+            "Each group compares the reported closed-world F1, open-world F1, and "
+            "unseen-class false-positive rate for Random Forest, 1D-CNN, and FOAP.",
+            "Open-world F1 includes known and UNKNOWN outcomes; unseen-class false "
+            "positives here mean known packets incorrectly rejected as UNKNOWN. "
+            "Higher F1 and lower false-positive rate have different meanings.",
+            "These are fixed manuscript reference values, not a local model bake-off. "
+            "A fair local comparison would require the same packet rows, class holdout, "
+            "session split, and threshold protocol for each implemented model.",
+        ),
+        (
+            r"F_{1,\mathrm{macro}}=\frac{1}{K}\sum_k"
+            r"\frac{2P_kR_k}{P_k+R_k}",
+            r"FPR_{\mathrm{unseen}}="
+            r"\frac{\#\{\text{known packets predicted UNKNOWN}\}}"
+            r"\#\{\text{known test packets}\}",
+        ),
+    )
 
 
 def render_packet_risk(metrics, title):
@@ -2698,14 +2958,7 @@ elif page == "Full Evaluation":
                 ("Baghdad", 0.554, 0.596, 0.631),
             ]
         ]),
-        "RQ3 - Open-world": pd.DataFrame([
-            {"Model": model, "Closed F1": closed, "Open F1": opened, "Unseen FPR": fpr}
-            for model, closed, opened, fpr in [
-                ("Random Forest", 0.771, 0.528, 0.342),
-                ("1D-CNN", 0.814, 0.573, 0.295),
-                ("FOAP", 0.842, 0.718, 0.146),
-            ]
-        ]),
+        "RQ3 - Open-world": RQ3_MODEL_REFERENCE.copy(),
     }
     selected_result = st.selectbox("Research question", list(reference_data))
     reported = reference_data[selected_result]
@@ -2919,6 +3172,31 @@ elif page == "Methodology":
     st.caption(
         "The risk score is an uncertainty proxy, not a calibrated probability of "
         "misclassification. Packet labels are inherited from flow labels."
+    )
+
+    st.subheader("RQ3 — packet rate and first-packet deviation")
+    st.write(
+        "The Conclusion compares each packet within its source capture. It uses the "
+        "first valid packet as the reference row, computes packet and byte rates only "
+        "for positive timestamp gaps, and ranks feature-space deviation from that "
+        "reference. The distance is a statistical packet-feature proxy, not an actual "
+        "network path measurement."
+    )
+    st.latex(
+        r"r_i=\frac{1}{\Delta t_i}\ \mathrm{packets/s},\qquad "
+        r"B_i=\frac{L_i}{\Delta t_i}\ \mathrm{bytes/s},\quad \Delta t_i>0"
+    )
+    st.latex(
+        r"D_{i,c}=\sqrt{\sum_j"
+        r"\left(\frac{x_{i,j}-x_{b(c),j}}{s_{c,j}}\right)^2},\qquad "
+        r"E_{i,c}=t_i-t_{b(c)}"
+    )
+    st.caption(
+        "The first packet has no preceding gap, so its rates are undefined. "
+        "The standardized feature distance compares packet length, payload length "
+        "when available, and inter-arrival time against the first packet of that "
+        "capture. It cannot infer geographic distance, router hops, or physical "
+        "propagation delay."
     )
 
     st.subheader("Split and interpretation safeguards")
@@ -3184,6 +3462,8 @@ elif page == "Conclusion":
                 "can still contribute flow features, but not packet-trace charts."
             )
 
+        render_rq3_packet_comparison(page_packets)
+
         st.subheader("RQ1–RQ3 results for the selected datasets")
         selected_dataset_key = tuple(sorted(int(value) for value in selected_ids))
         experiments = db.get_experiments()
@@ -3275,6 +3555,7 @@ elif page == "Conclusion":
             "Macro F1 and RQ3 open-world Macro F1 answer different questions and use "
             "different test populations; the bars are a summary, not a leaderboard."
         )
+        render_rq3_model_reference_comparison()
 
         st.subheader("Interpretation")
         for rq_code, description in (

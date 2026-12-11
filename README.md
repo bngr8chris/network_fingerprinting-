@@ -181,14 +181,23 @@ results.
 - **RQ3 — Open-world packet predictions and risk:** withholds selected application
   labels as unknown and rejects low-confidence packet predictions. It shows predicted
   packet labels and confidence-derived risk summaries alongside open-world scores.
-  Packet labels are inherited from matched flows.
+  The Conclusion also calculates per-capture packet/s and bytes/s from positive
+  inter-arrival gaps, ranks packets by rate, and compares packet-size/timing vectors
+  with each capture's first packet using standardized feature distance. This is a
+  statistical deviation proxy, not physical network distance or end-to-end latency.
+  Packet labels are inherited from matched flows. The Conclusion also shows the
+  manuscript-reference comparison of Random Forest, 1D-CNN, and FOAP; only the
+  Random-Forest open-world packet runner is locally reproduced by this application.
 
 RQ1's feature comparison reports rank associations, not causal effects. RQ2's packet
 travel time means inter-arrival time between captured packets, not one-way latency or
 round-trip time. RQ3 defines uncertainty risk as `1 - max(class probability)`; this
 score is not calibrated as a probability of an error. For open-world classification, a
 packet is rejected when its maximum known-class probability is below the selected
-threshold.
+threshold. The RQ3 feature-distance comparison uses the first packet of each capture as
+its reference row and standardizes packet length, payload length (when available), and
+inter-arrival time by within-capture standard deviations. It cannot infer geographic
+distance, hop count, or physical packet propagation from packet sizes and timestamps.
 
 Flow-level models use available numeric networking features together. Their held-out
 feature charts compare columns by repeatedly shuffling one column at a time and

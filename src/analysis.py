@@ -125,6 +125,102 @@ def per_class_f1_scores(
     })
 
 
+def build_rq3_packet_comparison(
+    frame: pd.DataFrame,
+) -> tuple[pd.DataFrame, int]:
+    """Rank packet rates and size/timing deviation from each capture's first packet."""
+    if frame.empty:
+        return pd.DataFrame(), 0
+    missing_columns = [
+        column for column in ("timestamp", "packet_length") if column not in frame
+    ]
+    if missing_columns:
+        raise ValueError(
+            "RQ3 packet comparison requires: " + ", ".join(missing_columns)
+        )
+
+    data = frame.copy()
+    data["_rq3_timestamp"] = pd.to_numeric(data["timestamp"], errors="coerce")
+    data["packet_length"] = pd.to_numeric(data["packet_length"], errors="coerce")
+    if "payload_length" in data:
+        data["payload_length"] = pd.to_numeric(
+            data["payload_length"], errors="coerce"
+        )
+    valid_rows = (
+        np.isfinite(data["_rq3_timestamp"])
+        & np.isfinite(data["packet_length"])
+    )
+    excluded_rows = int((~valid_rows).sum())
+    data = data.loc[valid_rows].copy()
+    if data.empty:
+        return data, excluded_rows
+
+    group_columns = [
+        column for column in ("dataset_id", "file_name") if column in data
+    ]
+    if not group_columns:
+        data["_rq3_capture"] = "All packets"
+        group_columns = ["_rq3_capture"]
+
+    data["_source_row_index"] = data.index
+    sort_columns = [*group_columns, "_rq3_timestamp"]
+    if "packet_index" in data:
+        sort_columns.append("packet_index")
+    data = data.sort_values(sort_columns, kind="mergesort").reset_index(drop=True)
+    grouped = data.groupby(group_columns, dropna=False, sort=False)
+    data["interarrival_seconds"] = grouped["_rq3_timestamp"].diff().fillna(0.0)
+    data["capture_elapsed_seconds"] = grouped["_rq3_timestamp"].transform(
+        lambda values: values - values.iloc[0]
+    )
+    if "packet_index" in data:
+        data["baseline_packet_index"] = grouped["packet_index"].transform("first")
+    else:
+        data["baseline_packet_index"] = grouped["_rq3_timestamp"].transform("first")
+
+    positive_gaps = data["interarrival_seconds"].gt(0)
+    data["packet_rate_pps"] = np.nan
+    data["byte_rate_Bps"] = np.nan
+    data.loc[positive_gaps, "packet_rate_pps"] = (
+        1.0 / data.loc[positive_gaps, "interarrival_seconds"]
+    )
+    data.loc[positive_gaps, "byte_rate_Bps"] = (
+        data.loc[positive_gaps, "packet_length"]
+        / data.loc[positive_gaps, "interarrival_seconds"]
+    )
+
+    feature_columns = ["packet_length"]
+    if "payload_length" in data and data["payload_length"].notna().any():
+        feature_columns.append("payload_length")
+    feature_columns.append("interarrival_seconds")
+    standardized_columns = []
+    for column in feature_columns:
+        mean = data.groupby(group_columns, dropna=False)[column].transform("mean")
+        scale = data.groupby(group_columns, dropna=False)[column].transform(
+            lambda values: values.std(ddof=0)
+        )
+        scale = scale.mask(~np.isfinite(scale) | scale.eq(0), 1.0)
+        standardized_name = f"_rq3_z_{column}"
+        data[standardized_name] = (data[column] - mean) / scale
+        standardized_columns.append(standardized_name)
+
+    distance_squared = pd.Series(0.0, index=data.index)
+    for column in standardized_columns:
+        baseline = data.groupby(group_columns, dropna=False)[column].transform("first")
+        distance_squared += (data[column] - baseline).pow(2)
+    data["baseline_feature_distance"] = np.sqrt(distance_squared)
+
+    for column in (
+        "packet_rate_pps",
+        "byte_rate_Bps",
+        "baseline_feature_distance",
+    ):
+        rank_column = f"{column}_rank_desc"
+        data[rank_column] = data.groupby(
+            group_columns, dropna=False
+        )[column].rank(method="min", ascending=False).astype("Int64")
+    return data, excluded_rows
+
+
 def summarize_packet_timing(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return packet inter-arrival samples and elapsed-time summaries by capture."""
     if frame.empty or "timestamp" not in frame:

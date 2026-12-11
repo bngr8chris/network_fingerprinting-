@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from src.analysis import (
+    build_rq3_packet_comparison,
     choose_packet_size_comparison_column,
     normalize_network_columns,
     per_class_f1_scores,
@@ -67,6 +68,31 @@ def test_per_class_f1_scores_derive_from_confusion_counts():
     assert scores["application"].tolist() == ["app-a", "app-b"]
     assert scores["f1_score"].tolist() == pytest.approx([10 / 13, 4 / 7])
     assert scores["test_packets"].tolist() == [6, 4]
+
+
+def test_rq3_comparison_ranks_rates_and_baseline_distance_per_capture():
+    packets = pd.DataFrame({
+        "dataset_id": [1, 1, 1, 1, 1, 1],
+        "file_name": ["capture-a"] * 4 + ["capture-b"] * 2,
+        "packet_index": [0, 2, 1, 3, 0, 1],
+        "timestamp": [10.0, 11.5, 10.5, float("nan"), 5.0, 7.0],
+        "packet_length": [100, 100, 200, 150, 80, 160],
+        "payload_length": [50, 50, 100, 70, 40, 80],
+    })
+
+    comparison, excluded_rows = build_rq3_packet_comparison(packets)
+
+    capture_a = comparison[comparison["file_name"] == "capture-a"]
+    capture_b = comparison[comparison["file_name"] == "capture-b"]
+    assert excluded_rows == 1
+    assert capture_a["packet_index"].tolist() == [0, 1, 2]
+    assert capture_a["interarrival_seconds"].tolist() == [0.0, 0.5, 1.0]
+    assert capture_a["packet_rate_pps"].iloc[1:].tolist() == [2.0, 1.0]
+    assert capture_a["byte_rate_Bps"].iloc[1:].tolist() == [400.0, 100.0]
+    assert capture_a["packet_rate_pps_rank_desc"].iloc[1:].tolist() == [1, 2]
+    assert capture_a["baseline_feature_distance"].iloc[0] == 0.0
+    assert capture_b["baseline_feature_distance"].iloc[0] == 0.0
+    assert capture_b["baseline_packet_index"].tolist() == [0, 0]
 
 
 def test_packet_timing_summary_reports_interarrival_and_capture_elapsed_time():
